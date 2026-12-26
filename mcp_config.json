@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "cli": {
+      "command": "python3",
+      "args": ["${PLUGIN_ROOT}/scripts/server.py"],
+      "timeoutSeconds": 600
+    }
+  }
+}

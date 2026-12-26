@@ -1,0 +1,307 @@
+"""Model turns as jobs: each goes on by itself when a call times out, and is never sent twice."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import json
+import secrets
+import threading
+import time
+from collections import OrderedDict
+from typing import Any, Callable
+
+from .codex import Codex, Connection, RpcFailed
+from .mcp_stdio import Call, ToolError
+
+MAX_RUNNING = 4
+KEEP_UNCLAIMED_S = 3600.0
+KEEP_CONVERSATIONS = 20
+_KEEP_RUNS = 50
+_LIMIT_WORDS = ("usageLimitExceeded", "rateLimitReached")
+
+
+def fingerprint(*parts: Any) -> str:
+    """A stable hash of plain values and bytes."""
+    digest = hashlib.sha256()
+    for part in parts:
+        raw = part if isinstance(part, bytes) else json.dumps(part, sort_keys=True).encode()
+        digest.update(str(len(raw)).encode() + b":" + raw)
+    return digest.hexdigest()
+
+
+class Conversation:
+    """A Codex thread that can be asked more than once while this server runs."""
+
+    def __init__(self, connection: Connection, thread_id: str, model: str):
+        self.id = f"talk-{secrets.token_hex(4)}"
+        self.connection, self.thread_id, self.model = connection, thread_id, model
+        self.busy = False
+
+
+class Run:
+    def __init__(
+        self,
+        kind: str,
+        key: str,
+        talk: Conversation,
+        images: int,
+        keep: Callable[["Run"], None],
+        about: dict[str, Any],
+    ):
+        self.id = f"{kind}-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
+        self.kind, self.key, self.talk, self.about = kind, key, talk, about
+        self.created = time.time()
+        self.model = talk.model
+        self.wanted_images = images
+        self.turn_id = ""
+        self.status = "running"
+        self.reason = ""
+        self.text = ""
+        self.images: list[bytes] = []
+        self.pages: list[str] = []
+        self.changed: list[str] = []
+        self.files: list[str] = []
+        self.tokens: dict[str, int] = {}
+        self.delivered = False
+        self.finished_at = 0.0
+        self.done = threading.Event()
+        self._keep = keep
+        self._said: list[tuple[str, str]] = []
+        self._trouble = ""
+        self._stopping = False
+
+    # -- events, always from the connection's one reader thread --
+
+    def watch(self, method: str, params: dict[str, Any]) -> None:
+        if self.done.is_set():
+            return
+        if method == "closed":
+            self._finish("failed", "Codex stopped in the middle of it.")
+        elif method == "turn/started":
+            self.turn_id = str((params.get("turn") or {}).get("id") or self.turn_id)
+        elif method == "item/completed":
+            item = params.get("item")
+            if isinstance(item, dict):
+                self._item(item)
+        elif method == "error" and not params.get("willRetry"):
+            self._trouble = _why(params.get("error")) or self._trouble
+        elif method == "model/rerouted":
+            self.model = str(params.get("toModel") or self.model)
+        elif method == "thread/tokenUsage/updated":
+            total = (params.get("tokenUsage") or {}).get("last") or {}
+            for name, label in (("inputTokens", "input"), ("outputTokens", "output")):
+                if isinstance(total.get(name), int):
+                    self.tokens[label] = self.tokens.get(label, 0) + total[name]
+        elif method == "turn/completed":
+            self._completed(params.get("turn") or {})
+
+    def _item(self, item: dict[str, Any]) -> None:
+        kind = item.get("type")
+        if kind == "agentMessage" and item.get("text"):
+            self._said.append((str(item.get("phase") or ""), str(item["text"])))
+        elif kind == "exitedReviewMode" and item.get("review"):
+            self._said.append(("final_answer", str(item["review"])))
+        elif kind == "webSearch":
+            action = item.get("action")
+            url = action.get("url") if isinstance(action, dict) else None
+            if url and url not in self.pages:
+                self.pages.append(str(url))
+        elif kind == "fileChange" and item.get("status") == "completed":
+            for change in item.get("changes") or []:
+                path = change.get("path") if isinstance(change, dict) else None
+                if path and path not in self.changed:
+                    self.changed.append(str(path))
+        elif kind == "imageGeneration":
+            self._picture(item)
+
+    def _picture(self, item: dict[str, Any]) -> None:
+        raw = b""
+        try:
+            raw = base64.b64decode(str(item.get("result") or ""), validate=True)
+        except (binascii.Error, ValueError):
+            pass
+        if not raw and item.get("savedPath"):
+            try:
+                with open(str(item["savedPath"]), "rb") as handle:
+                    raw = handle.read()
+            except OSError:
+                pass
+        if raw:
+            self.images.append(raw)
+        elif item.get("failure"):
+            self._trouble = "The ChatGPT plan's limit for images is used up."
+        else:
+            self._trouble = "ChatGPT made no picture."
+        if self.wanted_images and len(self.images) >= self.wanted_images:
+            # Everything is here. Ending now saves the model's closing words and extra pictures.
+            threading.Thread(target=self.stop, daemon=True).start()
+
+    def stop(self) -> None:
+        """Ask Codex to end the turn. What it already made is kept."""
+        self._stopping = True
+        try:
+            self.talk.connection.request(
+                "turn/interrupt", {"threadId": self.talk.thread_id, "turnId": self.turn_id}, 15
+            )
+        except (RpcFailed, ToolError):
+            pass  # It ended by itself in the meantime.
+
+    def _completed(self, turn: dict[str, Any]) -> None:
+        for item in turn.get("items") or []:
+            if isinstance(item, dict) and item.get("type") == "agentMessage" and not self._said:
+                self._item(item)
+        final = [text for phase, text in self._said if phase != "commentary"]
+        self.text = (final or [text for _, text in self._said] or [""])[-1].strip()
+        status = turn.get("status")
+        if self.images:
+            self._finish("completed", "")
+        elif status == "completed" and not self.wanted_images:
+            self._finish("completed", "")
+        elif status == "interrupted" and self._stopping:
+            self._finish("stopped", "It was stopped on request.")
+        else:
+            why = _why(turn.get("error")) or self._trouble
+            if not why and self.wanted_images:
+                why = "ChatGPT finished without making a picture."
+            self._finish("failed", why or "Codex gave no reason.")
+
+    def _finish(self, status: str, reason: str) -> None:
+        try:
+            self._keep(self)  # Results reach the disk even when nobody waits any more.
+        except (OSError, ToolError) as exc:
+            reason = f"{reason} The result could not be saved: {exc}".strip()
+        self.status, self.reason = status, reason
+        self.finished_at = time.time()
+        self.talk.busy = False
+        self.done.set()
+
+
+def _why(error: Any) -> str:
+    if not isinstance(error, dict):
+        return str(error or "")[:600]
+    info = error.get("codexErrorInfo")
+    if any(word in json.dumps(info) for word in _LIMIT_WORDS):
+        return "The ChatGPT plan's limit is used up. chatgpt_usage shows when it resets."
+    parts = (error.get("message"), error.get("additionalDetails"))
+    return " ".join(str(part) for part in parts if part)[:600]
+
+
+class Runs:
+    def __init__(self, codex: Codex):
+        self.codex = codex
+        self._runs: OrderedDict[str, Run] = OrderedDict()
+        self._talks: OrderedDict[str, Conversation] = OrderedDict()
+        self._lock = threading.RLock()
+
+    # -- conversations --
+
+    def open(self, **options: Any) -> Conversation:
+        connection = self.codex.connect()
+        started = self.codex.start_thread(connection, **options)
+        talk = Conversation(connection, started["thread"]["id"], str(started.get("model") or ""))
+        with self._lock:
+            self._talks[talk.id] = talk
+            idle = [t for t in self._talks.values() if not t.busy and t is not talk]
+            for old in idle[: max(0, len(self._talks) - KEEP_CONVERSATIONS)]:
+                self.forget(old)
+        return talk
+
+    def talk(self, talk_id: str) -> Conversation:
+        with self._lock:
+            talk = self._talks.get(talk_id)
+        if talk is None or talk.connection.closed.is_set():
+            raise ToolError(
+                f"The conversation {talk_id} is gone: they last only while this server runs. "
+                "Start a new one and put what matters into the prompt."
+            )
+        return talk
+
+    def forget(self, talk: Conversation) -> None:
+        """Let Codex unload a thread that nobody will ask again."""
+        with self._lock:
+            self._talks.pop(talk.id, None)
+        talk.connection.watch(talk.thread_id, None)
+
+        def leave() -> None:
+            try:
+                talk.connection.request("thread/unsubscribe", {"threadId": talk.thread_id}, 15)
+            except (RpcFailed, ToolError):
+                pass
+
+        threading.Thread(target=leave, daemon=True).start()
+
+    # -- turns --
+
+    def start(
+        self,
+        kind: str,
+        key: str,
+        open_talk: Callable[[], Conversation],
+        method: str,
+        params: dict[str, Any],
+        *,
+        images: int = 0,
+        keep: Callable[[Run], None] = lambda run: None,
+        **about: Any,
+    ) -> Run:
+        """Start one turn, or hand back the same request that is running or was never fetched."""
+        with self._lock:
+            for run in reversed(self._runs.values()):
+                fresh = time.time() - run.created < KEEP_UNCLAIMED_S
+                if run.key == key and fresh and not run.delivered:
+                    if run.status in ("running", "completed"):
+                        return run
+            running = [run for run in self._runs.values() if run.status == "running"]
+            if len(running) >= MAX_RUNNING:
+                raise ToolError(
+                    f"{MAX_RUNNING} ChatGPT jobs are already going. Wait for one to finish; "
+                    "chatgpt_job_status lists them."
+                )
+            self.codex.require_plan()
+            talk = open_talk()
+            if talk.busy:
+                raise ToolError("That conversation is still answering. Wait for it to finish.")
+            run = Run(kind, key, talk, images, keep, about)
+            talk.busy = True
+            self._runs[run.id] = run
+            while len(self._runs) > _KEEP_RUNS:
+                self._runs.pop(next(iter(self._runs)))
+        talk.connection.watch(talk.thread_id, run.watch)
+        try:
+            answer = talk.connection.request(method, {"threadId": talk.thread_id, **params}, 60)
+        except RpcFailed as exc:
+            run._finish("failed", str(exc))
+        except ToolError as exc:
+            # A slow answer doesn't mean that no turn started, so its events decide.
+            if talk.connection.closed.is_set():
+                run._finish("failed", str(exc))
+        else:
+            run.turn_id = run.turn_id or str((answer.get("turn") or {}).get("id") or "")
+        return run
+
+    def get(self, run_id: str) -> Run:
+        with self._lock:
+            run = self._runs.get(run_id)
+        if run is None:
+            raise ToolError(
+                f"No job {run_id} is known here. Jobs last only while this server runs; "
+                "chatgpt_job_status lists them."
+            )
+        return run
+
+    def recent(self) -> list[Run]:
+        with self._lock:
+            return list(reversed(self._runs.values()))[:10]
+
+    @staticmethod
+    def wait(run: Run, seconds: float, call: Call) -> None:
+        """Wait up to ``seconds``. When the client gives up, the turn goes on by itself."""
+        deadline = time.monotonic() + seconds
+        call.stage = f"ChatGPT is working on {run.kind}"
+        while not run.done.is_set():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            call.sleep(min(0.1, left))

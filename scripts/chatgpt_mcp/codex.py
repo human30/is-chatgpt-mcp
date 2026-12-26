@@ -1,0 +1,461 @@
+"""Talks to the user's own Codex client through ``codex app-server``.
+
+The ChatGPT sign-in stays where OpenAI's client keeps it: this file never reads, holds or sends
+a credential. It starts the installed ``codex`` command and exchanges JSON lines with it, the
+interface OpenAI documents at https://learn.chatgpt.com/docs/app-server.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from collections.abc import Mapping
+from typing import Any, Callable, Optional
+
+from . import __version__
+from .mcp_stdio import ToolError
+
+INSTALL = "https://learn.chatgpt.com/docs/codex/cli"
+# A gateway set as Codex's default provider would bill somebody else, so it is never used.
+PROVIDER = "openai"
+_SURE_FOR_S = 300.0
+_LIMITS_FOR_S = 60.0
+
+# Everything else stays out of the client's environment. OPENAI_API_KEY above all: Codex can
+# fall back to it, and then a call is billed per token.
+_KEPT_ENV = frozenset({
+    "ALL_PROXY", "APPDATA", "CODEX_HOME", "COMSPEC", "DBUS_SESSION_BUS_ADDRESS", "HOME",
+    "HOMEDRIVE", "HOMEPATH", "HTTPS_PROXY", "HTTP_PROXY", "LANG", "LC_ALL", "LC_CTYPE",
+    "LOCALAPPDATA", "LOGNAME", "NO_PROXY", "PATH", "PATHEXT", "PROGRAMDATA", "PROGRAMFILES",
+    "SHELL", "SSL_CERT_DIR", "SSL_CERT_FILE", "SYSTEMDRIVE", "SYSTEMROOT", "TEMP", "TMP",
+    "TMPDIR", "USER", "USERDOMAIN", "USERNAME", "USERPROFILE", "WINDIR", "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "__CF_USER_TEXT_ENCODING",
+})  # fmt: skip
+_QUIET = [
+    "item/agentMessage/delta",
+    "item/reasoning/summaryPartAdded",
+    "item/reasoning/summaryTextDelta",
+    "item/reasoning/textDelta",
+    "item/commandExecution/outputDelta",
+    "thread/realtime/outputAudio/delta",
+]
+# Nobody sits in front of this server, so whatever Codex would ask a person is declined.
+_DECLINED: dict[str, Any] = {
+    "item/commandExecution/requestApproval": {"decision": "decline"},
+    "item/fileChange/requestApproval": {"decision": "decline"},
+    "item/permissions/requestApproval": {"permissions": {}},
+    "mcpServer/elicitation/request": {"action": "decline", "content": None},
+    "item/tool/requestUserInput": {"answers": {}},
+}
+
+Watcher = Callable[[str, dict[str, Any]], None]
+
+
+class RpcFailed(Exception):
+    """Codex answered a request with an error."""
+
+
+class Settings:
+    def __init__(self, env: Mapping[str, str]):
+        def read(name: str) -> str:
+            value = (env.get(name) or "").strip()
+            return "" if value.startswith("${") else value
+
+        home = os.path.expanduser("~")
+        self.data_dir = read("PLUGIN_DATA") or os.path.join(home, ".chatgpt-mcp")
+        output = read("CHATGPT_MCP_OUTPUT_DIR") or os.path.join(self.data_dir, "outputs")
+        self.output_dir = os.path.abspath(os.path.expanduser(output))
+        self.binary = read("CHATGPT_MCP_CODEX")
+        self.allow_credits = read("CHATGPT_MCP_ALLOW_CREDITS").lower() in ("on", "1", "true", "yes")
+
+    @property
+    def empty_dir(self) -> str:
+        """A folder with nothing in it, for everything that is not about the user's code."""
+        path = os.path.join(os.path.realpath(self.data_dir), "empty")
+        os.makedirs(path, exist_ok=True)
+        return path
+
+
+def _extra_path() -> list[str]:
+    home = os.path.expanduser("~")
+    if os.name == "nt":
+        local = os.environ.get("LOCALAPPDATA", "")
+        return [os.path.join(local, "Programs", "OpenAI", "Codex", "bin")] if local else []
+    return [os.path.join(home, ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"]
+
+
+def find_codex(settings: Settings) -> str:
+    """The client's full path. Apps started from a dock have a short PATH, so look around."""
+    if settings.binary:
+        chosen = os.path.expanduser(settings.binary)
+        if not os.path.isfile(chosen):
+            raise ToolError(f"CHATGPT_MCP_CODEX points to {chosen}, which does not exist.")
+        return chosen
+    name = "codex.exe" if os.name == "nt" else "codex"
+    for folder in _extra_path():
+        place = os.path.join(folder, name)
+        if os.path.isfile(place) and os.access(place, os.X_OK):
+            return place
+    found = shutil.which("codex")
+    if found:
+        return found
+    raise ToolError(
+        f"The Codex CLI is not installed on this computer. The user can install it from {INSTALL} "
+        "and sign in with `codex login`, choosing ChatGPT."
+    )
+
+
+def environment() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k.upper() in _KEPT_ENV}
+    folders = [f for f in env.get("PATH", "").split(os.pathsep) if f]
+    env["PATH"] = os.pathsep.join(folders + [f for f in _extra_path() if f not in folders])
+    return env
+
+
+class Connection:
+    """One running ``codex app-server`` and everything that waits for its messages."""
+
+    def __init__(self, command: list[str], cwd: str, on_account: Watcher):
+        self._on_account = on_account
+        self._ids = itertools.count(1)
+        self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._pending: dict[int, dict[str, Any]] = {}
+        self._watchers: dict[str, Watcher] = {}
+        self._errors: list[str] = []
+        self.closed = threading.Event()
+        try:
+            self._process = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=cwd,
+                env=environment(),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError as exc:
+            raise ToolError(f"Codex could not be started: {exc.strerror}.") from None
+        threading.Thread(target=self._read, daemon=True).start()
+        threading.Thread(target=self._drain_errors, daemon=True).start()
+
+    # -- wire --
+
+    def _send(self, message: dict[str, Any]) -> None:
+        raw = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode(
+            "utf-8", "replace"
+        )
+        with self._write_lock:
+            try:
+                assert self._process.stdin is not None
+                self._process.stdin.write(raw + b"\n")
+                self._process.stdin.flush()
+            except (OSError, ValueError):
+                self._end()
+
+    def request(self, method: str, params: Any = None, timeout: float = 60.0) -> dict[str, Any]:
+        number = next(self._ids)
+        slot: dict[str, Any] = {"done": threading.Event()}
+        with self._lock:
+            self._pending[number] = slot
+        message: dict[str, Any] = {"id": number, "method": method}
+        if params is not None:
+            message["params"] = params
+        if not self.closed.is_set():
+            self._send(message)
+        else:
+            slot["done"].set()
+        answered = slot["done"].wait(timeout)
+        with self._lock:
+            self._pending.pop(number, None)
+        answer = slot.get("answer")
+        if answer is None:
+            if answered:
+                raise ToolError(f"Codex stopped unexpectedly. {self.last_words()}".strip())
+            raise ToolError(f"Codex did not answer {method} in {timeout:.0f} seconds.")
+        if "error" in answer:
+            error = answer["error"]
+            said = error.get("message") if isinstance(error, dict) else error
+            raise RpcFailed(str(said or "unknown error")[:600])
+        result = answer.get("result")
+        return result if isinstance(result, dict) else {}
+
+    def notify(self, method: str) -> None:
+        self._send({"method": method})
+
+    def watch(self, thread_id: str, watcher: Optional[Watcher]) -> None:
+        """Send this thread's events to ``watcher``; None ends that."""
+        with self._lock:
+            if watcher is None:
+                self._watchers.pop(thread_id, None)
+            else:
+                self._watchers[thread_id] = watcher
+
+    def _read(self) -> None:
+        assert self._process.stdout is not None
+        for line in self._process.stdout:
+            try:
+                message = json.loads(line.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            if isinstance(message, dict):
+                self._receive(message)
+        self._end()
+
+    def _receive(self, message: dict[str, Any]) -> None:
+        method = message.get("method")
+        if not isinstance(method, str):
+            with self._lock:
+                slot = self._pending.get(message.get("id"))  # type: ignore[arg-type]
+            if slot:
+                slot["answer"] = message
+                slot["done"].set()
+            return
+        if "id" in message:
+            reply: dict[str, Any] = {"id": message["id"]}
+            if method in _DECLINED:
+                reply["result"] = _DECLINED[method]
+            else:
+                reply["error"] = {"code": -32601, "message": "Not supported by this client"}
+            self._send(reply)
+            return
+        params = message.get("params")
+        params = params if isinstance(params, dict) else {}
+        if method.startswith("account/"):
+            self._on_account(method, params)
+            return
+        with self._lock:
+            watcher = self._watchers.get(str(params.get("threadId")))
+        if watcher:
+            watcher(method, params)
+
+    def _drain_errors(self) -> None:
+        assert self._process.stderr is not None
+        for line in self._process.stderr:
+            self._errors.append(line.decode("utf-8", "replace").strip())
+            del self._errors[:-20]
+
+    def last_words(self) -> str:
+        said = re.sub(r"\x1b\[[0-9;]*m", "", " ".join(self._errors[-3:]))
+        return re.sub(r"(?i)(bearer\s+|\bsk-|\beyJ)\S+", r"\1[hidden]", said)[-400:]
+
+    def _end(self) -> None:
+        with self._lock:
+            if self.closed.is_set():
+                return
+            self.closed.set()
+            waiting = list(self._pending.values())
+            watchers = list(self._watchers.values())
+        for slot in waiting:
+            slot["done"].set()
+        for watcher in watchers:
+            watcher("closed", {})
+
+    def close(self) -> None:
+        """Codex shuts down by itself when its input ends."""
+        try:
+            if self._process.stdin:
+                self._process.stdin.close()
+            self._process.wait(5)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            self._process.kill()
+
+
+class Codex:
+    """The user's Codex client: started when first needed, started again if it stops."""
+
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.version = ""
+        self._connection: Optional[Connection] = None
+        self._lock = threading.RLock()
+        self._account: tuple[float, dict[str, Any]] = (0.0, {})
+        self._limits: tuple[float, dict[str, Any]] = (0.0, {})
+        self._servers: list[str] = []
+
+    # -- connection --
+
+    def connect(self) -> Connection:
+        with self._lock:
+            if self._connection and not self._connection.closed.is_set():
+                return self._connection
+            command = [find_codex(self.settings), "app-server"]
+            connection = Connection(command, self.settings.empty_dir, self._account_event)
+            info = {"name": "chatgpt_mcp", "title": "ChatGPT MCP", "version": __version__}
+            wants = {"experimentalApi": True, "optOutNotificationMethods": _QUIET}
+            try:
+                hello = connection.request(
+                    "initialize", {"clientInfo": info, "capabilities": wants}, 30
+                )
+            except (RpcFailed, ToolError) as exc:
+                connection.close()
+                raise ToolError(
+                    f"Codex did not start its app server: {exc} An old version can be the reason; "
+                    "`codex update` brings the newest."
+                ) from None
+            connection.notify("initialized")
+            found = re.search(r"/(\d+\.\d+\.\d+\S*)", str(hello.get("userAgent") or ""))
+            self.version = found.group(1) if found else ""
+            self._account = self._limits = (0.0, {})
+            self._servers = self._configured_servers(connection)
+            self._connection = connection
+            return connection
+
+    @staticmethod
+    def _configured_servers(connection: Connection, cwd: Optional[str] = None) -> list[str]:
+        """Names of the MCP servers in the user's Codex settings, so that they can stay off."""
+        params: dict[str, Any] = {"includeLayers": False}
+        if cwd:
+            params["cwd"] = cwd  # A trusted project can bring servers of its own.
+        try:
+            config = connection.request("config/read", params).get("config")
+        except RpcFailed:
+            return []
+        servers = config.get("mcp_servers") if isinstance(config, dict) else None
+        return [str(name) for name in servers] if isinstance(servers, dict) else []
+
+    def ask(self, method: str, params: Any = None, timeout: float = 60.0) -> dict[str, Any]:
+        """A request that starts no model turn."""
+        try:
+            return self.connect().request(method, params, timeout)
+        except RpcFailed as exc:
+            raise ToolError(f"Codex refused {method}: {exc}") from None
+
+    def close(self) -> None:
+        with self._lock:
+            if self._connection:
+                self._connection.close()
+
+    # -- account --
+
+    def _account_event(self, method: str, params: dict[str, Any]) -> None:
+        # Both hold only a part of the picture, so the next look reads it again.
+        if method == "account/updated":
+            self._account = (0.0, {})
+        self._limits = (0.0, {})
+
+    def account(self) -> dict[str, Any]:
+        """The signed-in ChatGPT account. Anything billed per token is refused."""
+        read_at, account = self._account
+        if account and time.monotonic() - read_at < _SURE_FOR_S:
+            return account
+        found = self.ask("account/read", {"refreshToken": False}).get("account")
+        if not isinstance(found, dict):
+            raise ToolError(
+                "Codex is not signed in. The user can run `codex login` in a terminal and choose "
+                "ChatGPT."
+            )
+        if found.get("type") != "chatgpt":
+            raise ToolError(
+                "Codex is signed in with an API key or another provider, which is billed per use "
+                "instead of using the ChatGPT plan, so nothing was started. The user can switch "
+                "with `codex logout` and then `codex login`, choosing ChatGPT."
+            )
+        self._account = (time.monotonic(), found)
+        return found
+
+    def limits(self, fresh: bool = False) -> dict[str, Any]:
+        """The plan's limits as Codex reports them. Uses no model turn."""
+        self.account()
+        read_at, limits = self._limits
+        if fresh or not limits or time.monotonic() - read_at > _LIMITS_FOR_S:
+            limits = self.ask("account/rateLimits/read")
+            self._limits = (time.monotonic(), limits)
+        return limits
+
+    def require_plan(self) -> None:
+        """Refuse to start a turn that would be paid with money or credits."""
+        try:
+            self.account()
+            limits = self.limits()
+            bucket = limits.get("rateLimits")
+        except ToolError as exc:
+            raise ToolError(f"Nothing was started. {exc}") from None
+        bucket = bucket if isinstance(bucket, dict) else {}
+        full = [w for w in windows(bucket) if w["used_percent"] >= 100]
+        stopped = bucket.get("rateLimitReachedType") or limits.get("ordinaryUsageAllowed") is False
+        if not full and not stopped:
+            return
+        if self.settings.allow_credits and credits_left(bucket):
+            return
+        resets = [w["resets"] for w in full if w.get("resets")]
+        when = f" It resets at {max(resets)}." if resets else ""
+        spare = ""
+        if credits_left(bucket):
+            spare = (
+                " The account has extra credits, which cost money, so they are not used unless "
+                "the user sets CHATGPT_MCP_ALLOW_CREDITS=on."
+            )
+        raise ToolError(f"Nothing was started: the ChatGPT plan's limit is used up.{when}{spare}")
+
+    # -- threads --
+
+    def locked(self, cwd: Optional[str] = None, **features: bool) -> dict[str, Any]:
+        """Settings for one thread that keep the user's tools, servers and hooks out of it."""
+        servers = self._configured_servers(self.connect(), cwd) if cwd else self._servers
+        off = (
+            "apps", "browser_use", "computer_use", "goals", "hooks",
+            "image_generation", "memories", "multi_agent", "multi_agent_v2", "plugins",
+            "shell_tool", "view_image",
+        )  # fmt: skip
+        return {
+            "features": {**dict.fromkeys(off, False), **features},
+            "mcp_servers": {name: {"enabled": False} for name in servers},
+            "agents": {"enabled": False},
+            "skills": {"include_instructions": False, "bundled": {"enabled": False}},
+            "web_search": "disabled",
+        }
+
+    def start_thread(self, connection: Connection, **options: Any) -> dict[str, Any]:
+        params = {
+            "ephemeral": True,
+            "approvalPolicy": "never",
+            "modelProvider": PROVIDER,
+            **options,
+        }
+        try:
+            started = connection.request("thread/start", params, 90)
+        except RpcFailed as exc:
+            raise ToolError(f"Codex could not start: {exc}") from None
+        if not isinstance(started.get("thread"), dict):
+            raise ToolError("Codex started no conversation.")
+        return started
+
+    def models(self) -> list[dict[str, Any]]:
+        found = self.ask("model/list", {"limit": 100}).get("data")
+        return [m for m in found or [] if isinstance(m, dict) and m.get("model")]
+
+
+def windows(bucket: dict[str, Any]) -> list[dict[str, Any]]:
+    """The limit's windows in plain numbers."""
+    found = []
+    for name in ("primary", "secondary"):
+        raw = bucket.get(name)
+        if not isinstance(raw, dict) or not isinstance(raw.get("usedPercent"), (int, float)):
+            continue
+        used = float(raw["usedPercent"])
+        window: dict[str, Any] = {
+            "window": name,
+            "used_percent": round(used, 1),
+            "left_percent": round(max(0.0, 100.0 - used), 1),
+        }
+        minutes = raw.get("windowDurationMins")
+        if isinstance(minutes, (int, float)) and minutes > 0:
+            hours = minutes / 60
+            window["window"] = f"{hours:g} hours" if hours < 24 else f"{hours / 24:g} days"
+        resets = raw.get("resetsAt")
+        if isinstance(resets, (int, float)) and resets > 0:
+            window["resets"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(resets))
+        found.append(window)
+    return found
+
+
+def credits_left(bucket: dict[str, Any]) -> bool:
+    raw = bucket.get("credits")
+    return isinstance(raw, dict) and bool(raw.get("hasCredits") or raw.get("unlimited"))

@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ChatGPT Live</title>
+<style>
+  :root { color-scheme: light dark; --line: color-mix(in srgb, CanvasText 18%, transparent); }
+  body { margin: 0 auto; max-width: 40rem; padding: 2rem 1.25rem; font: 16px/1.6 system-ui, sans-serif; }
+  h1 { font-size: 1.25rem; margin: 0; }
+  #note { margin: .25rem 0 1.25rem; opacity: .75; }
+  button { font: inherit; padding: .6rem 1.1rem; border-radius: .6rem; border: 1px solid var(--line); background: transparent; color: inherit; cursor: pointer; }
+  button.main { background: CanvasText; color: Canvas; }
+  button[hidden] { display: none; }
+  #lines { margin-top: 1.5rem; border-top: 1px solid var(--line); }
+  #lines p { margin: .9rem 0; }
+  #lines b { display: block; font-size: .8rem; opacity: .65; }
+</style>
+<h1 id="title"></h1>
+<p id="note" role="status"></p>
+<button id="go" class="main"></button>
+<button id="mute" hidden></button>
+<button id="end" hidden></button>
+<audio id="voice" autoplay></audio>
+<div id="lines" aria-live="polite"></div>
+<script>
+const korean = navigator.language.startsWith("ko");
+document.documentElement.lang = korean ? "ko" : "en";
+const say = korean ? {
+  title: "ChatGPT 라이브", ready: "시작을 누르고 마이크를 허용하세요. 말하는 동안 ChatGPT 구독 한도를 써요.",
+  go: "시작", mute: "마이크 끄기", unmute: "마이크 켜기", end: "끝내기",
+  connecting: "연결하고 있어요…", talking: "말해 보세요.", muted: "마이크가 꺼져 있어요.",
+  over: "대화가 끝났어요. 이 창은 닫아도 돼요.", noMic: "마이크를 쓸 수 없어요. 브라우저의 마이크 권한을 확인하세요.",
+  failed: "연결하지 못했어요: ", you: "나", gpt: "ChatGPT",
+} : {
+  title: "ChatGPT Live", ready: "Press Start and allow the microphone. Talking uses your ChatGPT plan's limit.",
+  go: "Start", mute: "Mute", unmute: "Unmute", end: "End",
+  connecting: "Connecting…", talking: "Go ahead and talk.", muted: "Your microphone is off.",
+  over: "The conversation is over. You can close this window.", noMic: "The microphone can't be used. Check the browser's microphone permission.",
+  failed: "Could not connect: ", you: "You", gpt: "ChatGPT",
+};
+const $ = id => document.getElementById(id);
+const note = text => { $("note").textContent = text; };
+$("title").textContent = say.title; $("go").textContent = say.go;
+$("mute").textContent = say.mute; $("end").textContent = say.end; note(say.ready);
+let peer, mic, over = false;
+
+function hangUp(text) {
+  if (over) return;
+  over = true;
+  if (peer) peer.close();
+  if (mic) mic.getTracks().forEach(track => track.stop());
+  $("voice").srcObject = null;
+  for (const id of ["go", "mute", "end"]) $(id).hidden = true;
+  note(text);
+}
+
+function draw(lines) {
+  $("lines").replaceChildren(...lines.filter(line => line.text.trim()).map(line => {
+    const who = document.createElement("b"), row = document.createElement("p");
+    who.textContent = line.role === "user" ? say.you : say.gpt;
+    row.append(who, line.text);
+    return row;
+  }));
+}
+
+async function look() {
+  try {
+    const state = await (await fetch("state")).json();
+    draw(state.lines);
+    if (state.status === "ended") hangUp(say.over);
+  } catch { hangUp(say.over); }
+  if (!over) setTimeout(look, 1000);
+}
+
+$("go").onclick = async () => {
+  $("go").disabled = true;
+  try {
+    mic = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  } catch { note(say.noMic); $("go").disabled = false; return; }
+  note(say.connecting);
+  try {
+    peer = new RTCPeerConnection();
+    peer.ontrack = event => { $("voice").srcObject = event.streams[0] || new MediaStream([event.track]); };
+    peer.onconnectionstatechange = () => {
+      if (peer.connectionState === "connected") note(say.talking);
+      if (peer.connectionState === "failed") fetch("end", { method: "POST" });
+    };
+    mic.getTracks().forEach(track => peer.addTrack(track, mic));
+    peer.createDataChannel("oai-events");
+    await peer.setLocalDescription(await peer.createOffer());
+    await new Promise(done => {
+      if (peer.iceGatheringState === "complete") return done();
+      peer.onicegatheringstatechange = () => peer.iceGatheringState === "complete" && done();
+      setTimeout(done, 3000);
+    });
+    const answer = await (await fetch("offer", { method: "POST", body: peer.localDescription.sdp })).json();
+    if (!answer.sdp) throw new Error(answer.error || "");
+    await peer.setRemoteDescription({ type: "answer", sdp: answer.sdp });
+  } catch (error) { hangUp(say.failed + error.message); return; }
+  $("go").hidden = true; $("mute").hidden = $("end").hidden = false;
+  look();
+};
+$("mute").onclick = () => {
+  const track = mic.getAudioTracks()[0];
+  track.enabled = !track.enabled;
+  $("mute").textContent = track.enabled ? say.mute : say.unmute;
+  note(track.enabled ? say.talking : say.muted);
+};
+$("end").onclick = async () => { await fetch("end", { method: "POST" }).catch(() => {}); hangUp(say.over); };
+addEventListener("pagehide", () => { if (!over && peer) navigator.sendBeacon("end"); });
+</script>
+</html>
