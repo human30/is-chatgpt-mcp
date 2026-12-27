@@ -18,7 +18,7 @@ class ProtocolTest(CodexCase):
     def test_both_generations_of_the_protocol(self):
         old = self.client.request("initialize", {"protocolVersion": "2025-06-18"})["result"]
         self.assertEqual(old["protocolVersion"], "2025-06-18")
-        self.assertEqual(old["serverInfo"]["name"], "chatgpt")
+        self.assertEqual(old["serverInfo"]["name"], "is-chatgpt-mcp")
         new = self.client.request("server/discover", {"_meta": MODERN})["result"]
         self.assertEqual(new["supportedVersions"], ["2026-07-28"])
         call = {"name": "chatgpt_usage", "arguments": {}, "_meta": MODERN}

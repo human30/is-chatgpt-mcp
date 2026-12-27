@@ -1,17 +1,17 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
-  "name": "chatgpt",
-  "displayName": "ChatGPT Bridge",
-  "description": "Ask ChatGPT, make images, transcribe recordings, talk live and review code on your own ChatGPT plan, through the Codex client on your computer.",
-  "version": "0.3.0",
+  "name": "is-chatgpt-mcp",
+  "displayName": "is-chatgpt-mcp",
+  "description": "Ask, search the web, make images, transcribe, talk live and review code through your own signed-in Codex CLI. Independent project, not affiliated with OpenAI.",
+  "version": "0.4.0",
   "suggestedPrompts": [
-    "ChatGPT 구독 한도가 얼마나 남았어?",
-    "ChatGPT로 비 오는 서울 골목 그림을 그려줘",
-    "ChatGPT한테 이 코드 변경을 리뷰해 달라고 해줘"
+    "How much of my ChatGPT plan's limit is left?",
+    "Ask ChatGPT to draw a rainy alley in Seoul",
+    "Have ChatGPT review my uncommitted changes"
   ],
   "author": { "name": "human30", "url": "https://github.com/human30" },
-  "homepage": "https://github.com/human30/chatgpt-mcp",
-  "repository": "https://github.com/human30/chatgpt-mcp",
+  "homepage": "https://github.com/human30/is-chatgpt-mcp",
+  "repository": "https://github.com/human30/is-chatgpt-mcp",
   "license": "MIT",
   "keywords": ["chatgpt", "codex", "llm", "image", "transcription", "voice", "quota"]
 }

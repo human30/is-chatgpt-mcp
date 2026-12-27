@@ -74,7 +74,7 @@ class PluginTest(unittest.TestCase):
     def test_documents_name_only_real_tools(self):
         real = set(re.findall(r'"(chatgpt_[a-z_]+)",\n', load("scripts/chatgpt_mcp/tools.py")))
         self.assertEqual(len(real), 13)
-        for name in ("README.md", "skills/chatgpt/SKILL.md"):
+        for name in ("README.md", "README.ko.md", "skills/chatgpt/SKILL.md"):
             named = set(re.findall(r"`(chatgpt_[a-z_]+)`", load(name)))
             self.assertEqual(named, real, name)
 

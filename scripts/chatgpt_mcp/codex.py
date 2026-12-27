@@ -335,7 +335,7 @@ class Codex:
             connection = Connection(
                 command, self.settings.empty_dir, self._account_event, self.home
             )
-            info = {"name": "chatgpt_mcp", "title": "ChatGPT MCP", "version": __version__}
+            info = {"name": "is_chatgpt_mcp", "title": "is-chatgpt-mcp", "version": __version__}
             wants = {"experimentalApi": True, "optOutNotificationMethods": _QUIET}
             try:
                 hello = connection.request(
