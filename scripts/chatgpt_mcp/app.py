@@ -11,6 +11,7 @@ from .codex import Settings
 from .mcp_stdio import Server
 from .tools import Toolbox, build
 
+NAME = "is-chatgpt-mcp"
 INSTRUCTIONS = """\
 ChatGPT tools: ask ChatGPT models, search the web, make and edit images, transcribe recordings, \
 decide, review or change code, talk live, and see the plan's limits. Everything runs in the user's \
@@ -36,7 +37,7 @@ def _redact(value: str) -> str:
 def main() -> None:
     settings = Settings(os.environ)
     box = Toolbox(Accounts(settings))
-    server = Server("chatgpt", "ChatGPT", __version__, INSTRUCTIONS, build(box), redact=_redact)
+    server = Server(NAME, NAME, __version__, INSTRUCTIONS, build(box), redact=_redact)
     server.log(f"ready, version {__version__}, results go to {settings.output_dir}")
     try:
         server.run()
