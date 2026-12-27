@@ -32,6 +32,9 @@ class CodexCase(unittest.TestCase):
             "CHATGPT_MCP_CODEX": find_codex(),
             "CODEX_HOME": self.home,
             "PLUGIN_DATA": os.path.join(self.folder, "data"),
+            "CHATGPT_MCP_ACCOUNTS_DIR": os.path.join(self.folder, "accounts"),
+            "TEST_SETTINGS": self.fake.settings(),
+            **self.fake.environment(),
             **env,
         }
         client = Client({k: v for k, v in settings.items() if v is not None}, server=SERVE)

@@ -71,6 +71,12 @@ class Settings:
         self.data_dir = read("PLUGIN_DATA") or os.path.join(home, ".chatgpt-mcp")
         output = read("CHATGPT_MCP_OUTPUT_DIR") or os.path.join(self.data_dir, "outputs")
         self.output_dir = os.path.abspath(os.path.expanduser(output))
+        # Not in the plugin's own data folder: a reinstalled plugin must not lose sign-ins.
+        accounts = read("CHATGPT_MCP_ACCOUNTS_DIR") or os.path.join(
+            home, ".chatgpt-mcp", "accounts"
+        )
+        self.accounts_dir = os.path.abspath(os.path.expanduser(accounts))
+        self.codex_home = read("CODEX_HOME") or os.path.join(home, ".codex")
         self.binary = read("CHATGPT_MCP_CODEX")
         self.allow_credits = read("CHATGPT_MCP_ALLOW_CREDITS").lower() in ("on", "1", "true", "yes")
 
@@ -111,8 +117,11 @@ def find_codex(settings: Settings) -> str:
     )
 
 
-def environment() -> dict[str, str]:
+def environment(home: str = "") -> dict[str, str]:
+    """What Codex gets to see. ``home`` is the folder of an account other than the user's own."""
     env = {k: v for k, v in os.environ.items() if k.upper() in _KEPT_ENV}
+    if home:
+        env["CODEX_HOME"] = home
     folders = [f for f in env.get("PATH", "").split(os.pathsep) if f]
     env["PATH"] = os.pathsep.join(folders + [f for f in _extra_path() if f not in folders])
     return env
@@ -121,7 +130,7 @@ def environment() -> dict[str, str]:
 class Connection:
     """One running ``codex app-server`` and everything that waits for its messages."""
 
-    def __init__(self, command: list[str], cwd: str, on_account: Watcher):
+    def __init__(self, command: list[str], cwd: str, on_account: Watcher, home: str = ""):
         self._on_account = on_account
         self._ids = itertools.count(1)
         self._lock = threading.Lock()
@@ -137,7 +146,7 @@ class Connection:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 cwd=cwd,
-                env=environment(),
+                env=environment(home),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except OSError as exc:
@@ -268,10 +277,11 @@ class Connection:
 
 
 class Codex:
-    """The user's Codex client: started when first needed, started again if it stops."""
+    """One account's Codex client: started when first needed, started again if it stops."""
 
-    def __init__(self, settings: Settings):
-        self.settings = settings
+    def __init__(self, settings: Settings, name: str = "default", home: str = ""):
+        self.settings, self.name, self.home = settings, name, home
+        self.sign_ins: dict[str, dict[str, Any]] = {}  # How each sign-in ended, by its ID.
         self.version = ""
         self._connection: Optional[Connection] = None
         self._lock = threading.RLock()
@@ -286,7 +296,9 @@ class Codex:
             if self._connection and not self._connection.closed.is_set():
                 return self._connection
             command = [find_codex(self.settings), "app-server"]
-            connection = Connection(command, self.settings.empty_dir, self._account_event)
+            connection = Connection(
+                command, self.settings.empty_dir, self._account_event, self.home
+            )
             info = {"name": "chatgpt_mcp", "title": "ChatGPT MCP", "version": __version__}
             wants = {"experimentalApi": True, "optOutNotificationMethods": _QUIET}
             try:
@@ -335,10 +347,15 @@ class Codex:
     # -- account --
 
     def _account_event(self, method: str, params: dict[str, Any]) -> None:
-        # Both hold only a part of the picture, so the next look reads it again.
+        if method == "account/login/completed":
+            self.sign_ins[str(params.get("loginId"))] = params
+        # The others hold only a part of the picture, so the next look reads it again.
         if method == "account/updated":
             self._account = (0.0, {})
         self._limits = (0.0, {})
+
+    def forget_account(self) -> None:
+        self._account = self._limits = (0.0, {})
 
     def account(self) -> dict[str, Any]:
         """The signed-in ChatGPT account. Anything billed per token is refused."""
@@ -346,10 +363,20 @@ class Codex:
         if account and time.monotonic() - read_at < _SURE_FOR_S:
             return account
         found = self.ask("account/read", {"refreshToken": False}).get("account")
+        if not isinstance(found, dict) and self.home:
+            raise ToolError(
+                f"The account {self.name} is not signed in any more. chatgpt_add_account with the "
+                "same name opens OpenAI's sign-in page again."
+            )
         if not isinstance(found, dict):
             raise ToolError(
                 "Codex is not signed in. The user can run `codex login` in a terminal and choose "
                 "ChatGPT."
+            )
+        if found.get("type") != "chatgpt" and self.home:
+            raise ToolError(
+                f"The account {self.name} is signed in with an API key, which is billed per use, "
+                "so nothing was started. Remove it and add it again with ChatGPT."
             )
         if found.get("type") != "chatgpt":
             raise ToolError(
@@ -392,7 +419,8 @@ class Codex:
                 " The account has extra credits, which cost money, so they are not used unless "
                 "the user sets CHATGPT_MCP_ALLOW_CREDITS=on."
             )
-        raise ToolError(f"Nothing was started: the ChatGPT plan's limit is used up.{when}{spare}")
+        whose = f"the limit of the account {self.name}" if self.home else "the ChatGPT plan's limit"
+        raise ToolError(f"Nothing was started: {whose} is used up.{when}{spare}")
 
     # -- threads --
 

@@ -28,7 +28,7 @@ class ProtocolTest(CodexCase):
         listing = self.client.request("tools/list")["result"]["tools"]
         uses = {t["name"] for t in listing if "USES THE PLAN'S LIMIT" in t["description"]}
         nothing = {t["name"] for t in listing if "USES NOTHING" in t["description"]}
-        free = {"live_status", "job_status", "usage", "models"}
+        free = {"live_status", "job_status", "usage", "models", "add_account", "remove_account"}
         self.assertEqual(nothing, {f"chatgpt_{name}" for name in free})
         self.assertEqual(len(uses), 7)
         self.assertFalse(uses & nothing)

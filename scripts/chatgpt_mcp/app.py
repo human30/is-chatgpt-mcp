@@ -6,7 +6,8 @@ import os
 import re
 
 from . import __version__
-from .codex import Codex, Settings
+from .accounts import Accounts
+from .codex import Settings
 from .mcp_stdio import Server
 from .tools import Toolbox, build
 
@@ -20,6 +21,9 @@ a large batch.
 the same thing twice.
 - Files go in and out as absolute paths on this computer. Pass save_to to put results in the \
 user's workspace.
+- Several ChatGPT accounts can be registered with chatgpt_add_account. Use another one only when \
+the user names it. When a limit is used up, say so and when it resets, and stop there: OpenAI \
+forbids getting around limits.
 - The plan has no text to speech, no embeddings, no video and no Decisions API for other programs, \
 so there are no tools for them."""
 
@@ -30,7 +34,7 @@ def _redact(value: str) -> str:
 
 def main() -> None:
     settings = Settings(os.environ)
-    box = Toolbox(Codex(settings))
+    box = Toolbox(Accounts(settings))
     server = Server("chatgpt", "ChatGPT", __version__, INSTRUCTIONS, build(box), redact=_redact)
     server.log(f"ready, version {__version__}, results go to {settings.output_dir}")
     try:
