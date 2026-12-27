@@ -116,6 +116,16 @@ class SignInTest(AccountsCase):
         self.answer("chatgpt_ask", {"prompt": "x", "account": "work"})
         self.assertEqual(self.fake.askers(), ["b"])
 
+    def test_signed_in_from_a_terminal(self):
+        os.makedirs(self.kept)
+        self.fake.codex_home(os.path.join(self.kept, "Work"))
+        token = self.read(os.path.join(self.kept, "Work", "auth.json"))
+        self.assertIn(b"tokens", token)
+        _, facts = self.answer("chatgpt_ask", {"prompt": "x", "account": "work"})
+        self.assertEqual(facts["account"], "Work")
+        said = self.client.said("chatgpt_add_account", {"name": "WORK"}, 40)
+        self.assertEqual(said["status"], "already registered")
+
     def test_remove(self):
         self.three()
         self.fake.hold.clear()

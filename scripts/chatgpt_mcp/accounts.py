@@ -89,11 +89,11 @@ class Accounts:
         return len(self.names()) > 1
 
     def get(self, name: Optional[str] = None) -> Account:
-        wanted = _plain(name) if name and name.strip() else DEFAULT
-        known = self.names()
-        if wanted not in known:
+        asked = _plain(name) if name and name.strip() else DEFAULT
+        wanted = self._registered(asked)
+        if wanted is None:
             raise ToolError(
-                f"No account is called {wanted!r}. Registered: {', '.join(known)}. "
+                f"No account is called {asked!r}. Registered: {', '.join(self.names())}. "
                 "chatgpt_add_account registers another one when the user asks for it."
             )
         with self._lock:
@@ -101,6 +101,10 @@ class Accounts:
             if account is None:
                 account = self._open[wanted] = Account(wanted, self._codex(wanted))
             return account
+
+    def _registered(self, plain: str) -> Optional[str]:
+        """The name as its folder spells it: one made in a terminal can have capitals."""
+        return next((name for name in self.names() if name.lower() == plain), None)
 
     def opened(self) -> list[Account]:
         with self._lock:
@@ -122,6 +126,7 @@ class Accounts:
                 "default is the sign-in that Codex already has; `codex login` in a terminal "
                 "changes it. Pick another name for a further account."
             )
+        name = self._registered(name) or name
         with self._lock:
             sign_in = self._signing
             if sign_in is None or sign_in.name != name:
