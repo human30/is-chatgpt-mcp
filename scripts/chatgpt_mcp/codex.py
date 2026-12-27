@@ -20,6 +20,7 @@ from typing import Any, Callable, Optional
 
 from . import __version__
 from .mcp_stdio import ToolError
+from .quota import compare
 
 INSTALL = "https://learn.chatgpt.com/docs/codex/cli"
 # A gateway set as Codex's default provider would bill somebody else, so it is never used.
@@ -61,6 +62,10 @@ class RpcFailed(Exception):
     """Codex answered a request with an error."""
 
 
+class PlanExhausted(ToolError):
+    """Confirmed included-quota exhaustion, before any work was submitted."""
+
+
 class Settings:
     def __init__(self, env: Mapping[str, str]):
         def read(name: str) -> str:
@@ -78,6 +83,8 @@ class Settings:
         self.accounts_dir = os.path.abspath(os.path.expanduser(accounts))
         self.codex_home = read("CODEX_HOME") or os.path.join(home, ".codex")
         self.binary = read("CHATGPT_MCP_CODEX")
+        order = read("CHATGPT_MCP_ACCOUNT_ORDER")
+        self.account_order = order.split(",") if order else []
         self.allow_credits = read("CHATGPT_MCP_ALLOW_CREDITS").lower() in ("on", "1", "true", "yes")
 
     @property
@@ -276,6 +283,33 @@ class Connection:
             self._process.kill()
 
 
+class Measurement:
+    """A pair of reads on the same Codex connection, shared by jobs and live voice."""
+
+    def __init__(self, codex: Codex, included_only: bool = False):
+        self.codex = codex
+        with codex.measure_lock:
+            self.before = codex.require_plan(included_only)
+            self.overlap = bool(codex.measuring)
+            for other in codex.measuring:
+                other.overlap = True
+            codex.measuring.add(self)
+
+    def cancel(self) -> None:
+        with self.codex.measure_lock:
+            self.codex.measuring.discard(self)
+
+    def finish(self, connection: Connection) -> dict[str, Any]:
+        try:
+            after = connection.request("account/rateLimits/read", timeout=5)
+        except (RpcFailed, ToolError):
+            after = {}
+        finally:
+            self.cancel()
+        before, self.before = self.before, {}
+        return compare(before, after, self.overlap)
+
+
 class Codex:
     """One account's Codex client: started when first needed, started again if it stops."""
 
@@ -288,6 +322,8 @@ class Codex:
         self._account: tuple[float, dict[str, Any]] = (0.0, {})
         self._limits: tuple[float, dict[str, Any]] = (0.0, {})
         self._servers: list[str] = []
+        self.measure_lock = threading.Lock()
+        self.measuring: set[Measurement] = set()
 
     # -- connection --
 
@@ -396,31 +432,33 @@ class Codex:
             self._limits = (time.monotonic(), limits)
         return limits
 
-    def require_plan(self) -> None:
+    def require_plan(self, included_only: bool = False) -> dict[str, Any]:
         """Refuse to start a turn that would be paid with money or credits."""
         try:
             self.account()
-            limits = self.limits()
+            limits = self.limits(fresh=True)
             bucket = limits.get("rateLimits")
         except ToolError as exc:
             raise ToolError(f"Nothing was started. {exc}") from None
         bucket = bucket if isinstance(bucket, dict) else {}
         full = [w for w in windows(bucket) if w["used_percent"] >= 100]
-        stopped = bucket.get("rateLimitReachedType") or limits.get("ordinaryUsageAllowed") is False
-        if not full and not stopped:
-            return
-        if self.settings.allow_credits and credits_left(bucket):
-            return
+        state = plan_state(limits)
+        if state == "available":
+            return limits
+        if state != "exhausted":
+            raise ToolError("Nothing was started: cannot confirm ordinary plan access.")
+        if not included_only and self.settings.allow_credits and credits_left(bucket):
+            return limits
         resets = [w["resets"] for w in full if w.get("resets")]
         when = f" It resets at {max(resets)}." if resets else ""
         spare = ""
-        if credits_left(bucket):
+        if not included_only and credits_left(bucket):
             spare = (
                 " The account has extra credits, which cost money, so they are not used unless "
                 "the user sets CHATGPT_MCP_ALLOW_CREDITS=on."
             )
         whose = f"the limit of the account {self.name}" if self.home else "the ChatGPT plan's limit"
-        raise ToolError(f"Nothing was started: {whose} is used up.{when}{spare}")
+        raise PlanExhausted(f"Nothing was started: {whose} is used up.{when}{spare}")
 
     # -- threads --
 
@@ -458,6 +496,30 @@ class Codex:
     def models(self) -> list[dict[str, Any]]:
         found = self.ask("model/list", {"limit": 100}).get("data")
         return [m for m in found or [] if isinstance(m, dict) and m.get("model")]
+
+
+def plan_state(limits: dict[str, Any]) -> str:
+    """Only an exhausted ordinary quota makes the next account eligible."""
+    bucket = limits.get("rateLimits")
+    if not isinstance(bucket, dict):
+        return "unknown"
+    reached = bucket.get("rateLimitReachedType")
+    if reached not in (None, "rate_limit_reached") or bucket.get("spendControlReached"):
+        return "blocked"
+    values = []
+    for name in ("primary", "secondary"):
+        window = bucket.get(name)
+        if window is None:
+            continue
+        used = window.get("usedPercent") if isinstance(window, dict) else None
+        if type(used) not in (int, float) or not 0 <= used <= 100:
+            return "unknown"
+        values.append(used)
+    if reached or 100 in values:
+        return "exhausted"
+    if limits.get("ordinaryUsageAllowed") is False or not values:
+        return "unknown"
+    return "available"
 
 
 def windows(bucket: dict[str, Any]) -> list[dict[str, Any]]:

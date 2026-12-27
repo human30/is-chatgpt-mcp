@@ -21,9 +21,10 @@ a large batch.
 the same thing twice.
 - Files go in and out as absolute paths on this computer. Pass save_to to put results in the \
 user's workspace.
-- Several ChatGPT accounts can be registered with chatgpt_add_account. Use another one only when \
-the user names it. When a limit is used up, say so and when it resets, and stop there: OpenAI \
-forbids getting around limits.
+- Pin a named account with account. Only use account_order for a user-approved list for new jobs. \
+The server checks included quota before dispatch. Never retry a refused job on another account.
+- service_tier=fast requests priority for one job and can use more quota. Report quota deltas in \
+percentage points; an unchanged reading does not prove zero consumption.
 - The plan has no text to speech, no embeddings, no video and no Decisions API for other programs, \
 so there are no tools for them."""
 

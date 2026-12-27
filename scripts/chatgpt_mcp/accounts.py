@@ -3,7 +3,7 @@
 Codex keeps one sign-in per ``CODEX_HOME`` folder. The account called ``default`` is the one the
 user already has in Codex, and nothing about it changes. Every other account gets a folder here,
 and the user signs in to it on OpenAI's own page: this file never sees a password or a token.
-Which account does a job is the caller's choice alone. Nothing here moves a job to another one.
+The caller can pin an account or authorize an order for new jobs. Started jobs never move.
 """
 
 from __future__ import annotations
@@ -107,6 +107,13 @@ class Accounts:
             if account is None:
                 account = self._open[wanted] = Account(wanted, self._codex(wanted))
             return account
+
+    def pool(self, order: list[str]) -> list[Account]:
+        """Resolve the entire explicit list before routing anything. Never discover alternates."""
+        accounts = [self.get(_plain(name)) for name in order]
+        if len(set(accounts)) != len(accounts):
+            raise ToolError("Each account in the account order must be different.")
+        return accounts
 
     def _registered(self, plain: str) -> Optional[str]:
         """The name as its folder spells it: one made in a terminal can have capitals."""
@@ -225,7 +232,7 @@ class Accounts:
         return {
             **(self._signed_in(name) or {"account": name}),
             "status": "registered",
-            "next": f"Pass account={name} to use it. Without account, {DEFAULT} is used.",
+            "next": f"Pass account={name} to pin a job to this account.",
         }
 
     def _drop(self) -> None:

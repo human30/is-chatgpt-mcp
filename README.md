@@ -63,9 +63,9 @@ MCP는 소리를 실어 나를 수 없어요. 그래서 부르면 내 컴퓨터�
 2. OpenAI 로그인 창이 열리면 **추가할 계정**을 골라 로그인해요. 비밀번호는 OpenAI 화면에만 넣어요.
 3. 셋째 계정도 이름만 바꿔서 똑같이 해요. 이름은 한글도 돼요.
 
-등록한 뒤에는 "work 계정으로 그려줘"처럼 이름을 불러서 골라요. 이름을 안 부르면 `default`를 써요. "계정별 한도 보여줘"라고 하면 계정마다 남은 한도가 나오고, 답마다 어느 계정을 썼는지 적혀요.
+등록한 뒤에는 "work 계정으로 그려줘"처럼 이름을 불러서 골라요. 계정 순서를 따로 설정하지 않으면 `default`를 써요. "계정별 한도 보여줘"라고 하면 계정마다 남은 한도가 나오고, 답마다 어느 계정을 썼는지 적혀요.
 
-- **한도가 차도 다른 계정으로 저절로 넘어가지 않아요.** 클로드는 바보라서 이런기능 못만들어요.
+- **새 작업에 쓸 계정 순서를 정할 수 있어요.** 예를 들어 “이번엔 default, work 순서로 써 줘”라고 하세요. 등록만 한 계정에 요청을 보내지는 않아요. 아래에 설정 방법이 있어요.
 - **계정끼리 섞이지 않아요.** 계정마다 Codex 폴더와 프로그램을 따로 쓰고, 대화와 작업은 시작한 계정에만 남아요. 이미 등록한 계정으로 또 로그인하면 등록하지 않고 알려 줘요.
 - **OpenAI가 막을 수 있어요.** OpenAI는 한 기기에서 쓸 수 있는 유료 개인 계정(Go, Plus, Pro) 수를 제한하는데, 몇 개인지는 밝히지 않아요. `Device limit reached`가 나오면 그 계정은 이 컴퓨터에서 못 쓰고, 다른 계정에서 로그아웃해도 풀린다는 보장이 없어요. 자세한 건 [OpenAI 도움말](https://help.openai.com/en/articles/20001559-understanding-card-and-device-limits-in-chatgpt)에 있어요.
 - **로그인은 `~/.chatgpt-mcp/accounts` 안에 계정별로 저장돼요.** 로그인 정보가 든 폴더이니 남에게 보내거나 레포에 올리지 마세요. `~/.codex/AGENTS.md`의 지시는 `default`에만 들어가요.
@@ -76,6 +76,37 @@ MCP는 소리를 실어 나를 수 없어요. 그래서 부르면 내 컴퓨터�
 mkdir -p ~/.chatgpt-mcp/accounts/work
 CODEX_HOME=~/.chatgpt-mcp/accounts/work codex login
 ```
+
+### 한도가 찼을 때 다음 계정 쓰기
+
+매번 같은 순서로 쓰려면 MCP 서버 환경 변수에 `CHATGPT_MCP_ACCOUNT_ORDER=default,work`를 설정하고 서버를 다시 시작해요. `chatgpt_usage`에서 설정한 순서(`account_order`)와 지금 한도 기준으로 쓸 계정(`next_account`)을 볼 수 있어요. 한 번만 지정하려면 이렇게 `chatgpt_ask`를 불러요.
+
+```json
+{
+  "prompt": "이 문장을 다듬어 줘: 내일 중으로 답장을 드리겠습니다.",
+  "account_order": ["default", "work"],
+  "service_tier": "fast"
+}
+```
+
+- 새 작업마다 앞에서부터 구독 한도를 확인해요. 이미 소진된 계정만 건너뛰고, 결과에 사용한 `account`와 건너뛴 `skipped_accounts`를 알려 줘요. 모두 소진됐으면 멈추고 Codex가 알려 준 초기화 시각을 표시해요. 순서로 선택할 때는 추가 크레딧을 켰어도 잔액을 이유로 소진된 계정을 선택하지 않아요.
+- 한 계정을 지정한 `account`나 이어서 묻는 `conversation`은 항상 그 계정에 고정돼요. 둘 중 하나와 `account_order`를 함께 쓰지 마세요. 라이브도 창을 열 때 계정이 정해져요.
+- **본인에게 사용 권한이 있고 같은 자료를 보내도 되는 계정만** 순서에 넣으세요. 개인·회사 계정 사이에 파일이나 코드를 잘못 보내지 않도록 주의하세요. [서비스 약관](https://openai.com/policies/terms-of-use/)과 조직 정책을 지켜야 해요. 로그인 오류, 지출 제한, 한도 조회 실패, 모델 미지원은 다른 계정으로 재시도하지 않아요. 이미 보낸 작업도 429나 시간 초과가 나더라도 옮기지 않아요.
+
+### Fast 모드와 호출별 사용량
+
+라이브를 제외한 여섯 가지 작업은 `service_tier`를 받아요. `fast`와 `priority`는 같은 빠른 모드이고, `default`는 일반 속도예요. 생략하면 Codex 설정을 따라요. 한 번만 적용되므로 다음 질문까지 Fast로 바뀌지는 않아요. **Fast는 한도를 더 쓸 수 있어요.** `chatgpt_models`의 `service_tiers`와 `default_service_tier`에서 모델별 지원 여부와 카탈로그 기본값을 확인하세요. 결과의 `requested_service_tier`는 요청한 값이지 속도 보장은 아니에요.
+
+작업이 끝나면 결과의 `quota.primary`와 `quota.secondary`에 구독 한도의 전후 사용률과 차이를 담아요. 예를 들어 다음은 5시간 한도 사용률이 12%에서 15%로 **3%p** 늘었다는 뜻이에요.
+
+```json
+{"minutes": 300, "before_percent": 12, "after_percent": 15, "delta_pp": 3, "status": "observed"}
+```
+
+- `minutes`는 한도 구간 길이, `resets_at`은 초기화 시각(Unix 초)이에요. 두 구간의 길이는 요금제마다 다를 수 있어요.
+- Codex가 알려 주는 **계정 전체의 정수 퍼센트**를 비교해요. 반영 지연이나 다른 앱 사용량이 섞일 수 있어요. `unchanged`(0%p)는 표시가 그대로라는 뜻이지 무료라는 뜻이 아니에요.
+- 같은 서버에서 같은 계정 작업이 겹치면 `overlap`, 구간이 바뀌거나 사용률이 줄면 `window_changed`로 표시하고 차이는 `null`로 둬요. 비교할 자료가 아예 없으면 `quota.status`가 `unavailable`이에요. 조회가 실패해도 작업 결과는 남아요.
+- 진행 중에는 `pending`이에요. 나중에 `chatgpt_job_status`로 찾아도 완료 직후에 측정한 값이 나와요. 라이브는 시작 버튼을 누른 뒤부터 종료까지를 한 번으로 보고 `chatgpt_live_status`에 돌려줘요.
 
 ## OpenAI 문서에 있는 길과 아직 아닌 길
 
@@ -135,6 +166,7 @@ stdio MCP를 지원하는 앱이면 이렇게 넣어요. 시간 제한 설정이
 | `CHATGPT_MCP_OUTPUT_DIR` | 결과를 저장할 폴더. 기본은 `~/.chatgpt-mcp/outputs`, 플러그인에서는 플러그인 데이터 폴더. |
 | `CHATGPT_MCP_CODEX` | `codex` 명령의 위치. 흔한 설치 위치와 PATH는 알아서 찾아요. |
 | `CHATGPT_MCP_ACCOUNTS_DIR` | 더 등록한 계정의 로그인을 둘 폴더. 기본은 `~/.chatgpt-mcp/accounts`. |
+| `CHATGPT_MCP_ACCOUNT_ORDER` | 새 작업에 사용할 계정 순서. 예: `default,work`. 생략하면 `default` 한 계정만 써요. |
 | `CHATGPT_MCP_ALLOW_CREDITS` | `on`이면 한도가 다 찬 뒤 추가 크레딧을 써요. 기본은 꺼짐. |
 
 ## 코드

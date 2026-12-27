@@ -35,6 +35,16 @@ limits of the ChatGPT plan, not money and never an API key.
 - When a call times out, the job goes on. Repeat the *same* call or use `chatgpt_job_status` to
   get its result; neither uses the limit twice.
 
+## Speed and measurements
+
+- For one job other than live voice, `service_tier: fast` requests `priority` and can use more
+  quota. `default` requests normal speed; omit to inherit Codex settings. Check `service_tiers`
+  in `chatgpt_models`. Do not claim that a requested tier proves actual speed.
+- Read `quota.primary` and `quota.secondary` on completion (for live voice, after it ends).
+  Report `delta_pp` in percentage points alongside `minutes`. These are account-wide readings:
+  rounding, delayed updates or another client may affect them. `unchanged` is not proof of zero
+  consumption. Never estimate missing, overlapping or reset-crossing deltas from token counts.
+
 ## Accounts
 
 The account `default` is the Codex sign-in the computer already has. Others have the name the user
@@ -46,9 +56,12 @@ gave them; `chatgpt_usage` lists all of them.
 - Pass `account` only when the user names an account, and keep to it for that piece of work. A
   conversation stays with the account it started on.
 - When there are several, say which account an answer came from.
-- A used-up limit is where the work stops: tell the user when it resets. Never move the work to
-  another account for that reason and don't suggest it, because OpenAI forbids getting around
-  limits.
+- A configured `CHATGPT_MCP_ACCOUNT_ORDER` applies to new jobs. For an explicitly requested
+  order, pass `account_order` (e.g. `["default", "work"]`) instead of `account`, never with a
+  conversation. Only use accounts authorized for this material. Do not invent a pool, pool
+  unrelated workspaces, or bypass restrictions. The server skips exhausted accounts before
+  dispatch only. If it stops, report the problem and any reset times; never replay a refusal.
+- `chatgpt_usage` shows the configured order and quota-based next account when available.
 - `Device limit reached` comes from OpenAI: that paid account can't be used on this computer. Pass
   it on, and don't try the sign-in again.
 

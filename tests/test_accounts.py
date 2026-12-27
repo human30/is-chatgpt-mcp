@@ -7,6 +7,8 @@ import os
 import stat
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from urllib.parse import urlparse
 
@@ -178,6 +180,19 @@ class ApartTest(AccountsCase):
         self.assertEqual((said, facts["account"]), ("More from b.", "work"))
         self.assertEqual(self.fake.askers(), ["b", "a", "b"])
 
+    def test_busy_conversation_rejection_does_not_overlap_quota(self):
+        _, first = self.answer("chatgpt_ask", {"prompt": "hello"})
+        self.fake.hold.clear()
+        follow = {"conversation": first["conversation"], "prompt": "more", "wait_seconds": 0}
+        job = self.client.said("chatgpt_ask", follow, 40)
+        error = self.client.refused("chatgpt_ask", {**follow, "prompt": "different"}, 40)
+        self.assertIn("still answering", error)
+        self.fake.used += 3
+        self.fake.hold.set()
+        _, facts = self.answer("chatgpt_job_status", {"job_id": job["job_id"]})
+        self.assertEqual(self.fake.askers(), ["a", "a"])
+        self.assertEqual(facts["quota"]["primary"]["delta_pp"], 3)
+
     def test_three_accounts_at_the_same_time(self):
         self.three()
         self.fake.hold.clear()
@@ -193,6 +208,162 @@ class ApartTest(AccountsCase):
         for body, who in zip(self.fake.asked(), self.fake.askers()):
             number = next(n for n in range(6) if f'"p{n}"' in json.dumps(body))
             self.assertEqual(asked[number][1], who)
+
+    def test_blank_account_cannot_bypass_pool(self):
+        self.add("work", "b")
+        pool = self.start(CHATGPT_MCP_ACCOUNT_ORDER="work")
+        for name in (" ", ""):
+            with self.subTest(account=name):
+                error = pool.refused("chatgpt_ask", {"prompt": "x", "account": name}, 40)
+                self.assertIn("account must not be empty", error)
+            with self.subTest(usage=name):
+                pool.refused("chatgpt_usage", {"account": name}, 40)
+        self.assertEqual(self.fake.askers(), [])
+
+    def test_pool_uses_only_available_included_quota_in_the_given_order(self):
+        self.three()
+        self.fake.used_by = {"a": 100, "b": 40, "c": 20}
+        pool = self.start(CHATGPT_MCP_ACCOUNT_ORDER="default,셋째,work",
+                          CHATGPT_MCP_ALLOW_CREDITS="on")
+        usage = pool.said("chatgpt_usage", {}, 40)
+        self.assertEqual(usage["account_order"], ["default", "셋째", "work"])
+        self.assertEqual(usage["next_account"], "셋째")
+        _, facts = self.answer("chatgpt_ask", {"prompt": "x", "service_tier": "fast"}, pool)
+        self.assertEqual(facts["account"], "셋째")
+        self.assertEqual(facts["skipped_accounts"], ["default"])
+        self.assertEqual(facts["quota"]["primary"]["before_percent"], 20)
+        self.assertEqual(self.fake.asked()[0]["service_tier"], "priority")
+        self.fake.used_by["c"] = 100
+        follow = {"conversation": facts["conversation"], "prompt": "again"}
+        self.assertIn("used up", pool.refused("chatgpt_ask", follow, 40))
+        _, facts = self.answer("chatgpt_ask", {"prompt": "y"}, pool)
+        self.assertEqual(facts["skipped_accounts"], ["default", "셋째"])
+        self.fake.used_by["b"] = 100
+        error = pool.refused("chatgpt_ask", {"prompt": "z"}, 40)
+        self.assertIn("resets at", error)
+        self.assertIn("work", error)
+        self.assertEqual(self.fake.askers(), ["c", "b"])
+
+    def test_pool_retries_find_the_original_job_even_after_reset(self):
+        self.add("work", "b")
+        self.fake.used_by = {"a": 100}
+        self.fake.hold.clear()
+        pool = self.start(CHATGPT_MCP_ACCOUNT_ORDER="default,work")
+        ask = {"prompt": "x", "wait_seconds": 0}
+        first = pool.said("chatgpt_ask", ask, 40)
+        self.fake.used_by["a"] = 0
+        second = pool.said("chatgpt_ask", ask, 40)
+        self.fake.hold.set()
+        self.assertEqual(first["job_id"], second["job_id"])
+        _, answer = self.answer("chatgpt_job_status", {"job_id": first["job_id"]}, pool)
+        self.assertEqual(answer["account"], "work")
+        self.fake.used_by["b"] = 100
+        follow = {"prompt": "more", "conversation": answer["conversation"]}
+        self.assertIn("used up", pool.refused("chatgpt_ask", follow, 40))
+        self.assertIn("used up", pool.refused("chatgpt_ask", {**ask, "account": "work"}, 40))
+        self.assertEqual(self.fake.askers(), ["b"])
+
+    def test_pool_retry_reports_only_the_job_owner(self):
+        self.add("work", "b")
+        self.fake.used_by = {"a": 100}
+        pool = self.start(CHATGPT_MCP_ACCOUNT_ORDER="default,work")
+        self.fake.answers = [429, [says("not JSON")]]
+        decide = {"input": "x", "questions": [{"question": "Good?", "type": "yes_no"}]}
+        for tool, args in (("chatgpt_ask", {"prompt": "x"}), ("chatgpt_decide", decide)):
+            with self.subTest(tool=tool):
+                self.fake.hold.clear()
+                job = pool.said(tool, {**args, "wait_seconds": 0}, 40)
+                self.assertEqual(job["account"], "work")
+                retry = pool.begin("tools/call", {"name": tool, "arguments": args})
+                self.fake.hold.set()
+                result = pool.wait(retry, 40)["result"]
+                self.assertTrue(result["isError"])
+                error = result["content"][0]["text"]
+                if tool == "chatgpt_ask":
+                    self.assertIn(job["job_id"], error)
+                    self.assertIn('"account": "work"', error)
+                else:
+                    self.assertIn("did not fit", error)
+                    self.assertIn("Account: work", error)
+                self.assertNotIn("Account: default", error)
+        self.assertEqual(self.fake.askers(), ["b", "b"])
+
+    def test_one_call_order_and_live_stay_pinned(self):
+        self.add("work", "b")
+        self.fake.used_by = {"a": 100}
+        args = {"open_browser": False, "account_order": ["default", "work"]}
+        job = self.client.said("chatgpt_start_live", args, 40)
+        self.assertEqual(job["account"], "work")
+        self.assertEqual(job["skipped_accounts"], ["default"])
+        self.fake.used_by["a"] = 0
+        self.assertEqual(visit(job["page"], "offer", "POST", OFFER)[0], 200)
+        self.assertEqual([who for path, _, who in self.fake.seen if "/realtime/calls" in path], ["b"])
+        self.answer("chatgpt_live_status", {"stop": True})
+        for bad in ({"account": "work", "account_order": ["work"]},
+                    {"account_order": ["default", "DEFAULT"]},
+                    {"account_order": ["default", "unknown"]}):
+            self.client.refused("chatgpt_ask", {"prompt": "x", **bad})
+        self.assertEqual(self.fake.asked(), [])
+
+    def wait_unclaimed(self, pool, job, status):
+        # Listing jobs, unlike fetching one by ID, leaves the result unclaimed.
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            recent = pool.said("chatgpt_job_status")["recent_jobs"][0]
+            self.assertEqual(recent["job_id"], job["job_id"])
+            if recent["status"] != "running":
+                self.assertEqual(recent["status"], status)
+                return
+            time.sleep(0.05)
+        self.fail("Job did not finish")
+
+    def test_pool_retry_returns_unclaimed_failure(self):
+        self.add("work", "b")
+        pool = self.start(CHATGPT_MCP_ACCOUNT_ORDER="default,work")
+        self.fake.answers = [429]
+        self.fake.hold.clear()
+        ask = {"prompt": "once", "wait_seconds": 0}
+        job = pool.said("chatgpt_ask", ask, 40)
+        self.fake.used_by["a"] = 100
+        self.fake.hold.set()
+        self.wait_unclaimed(pool, job, "failed")
+        error = pool.refused("chatgpt_ask", ask, 40)
+        self.assertIn(job["job_id"], error)
+        self.assertEqual(self.fake.askers(), ["a"])
+
+    def test_pool_retry_returns_unclaimed_stop(self):
+        self.add("work", "b")
+        pool = self.start(CHATGPT_MCP_ACCOUNT_ORDER="default,work")
+        self.fake.hold.clear()
+        ask = {"prompt": "once", "wait_seconds": 0}
+        job = pool.said("chatgpt_ask", ask, 40)
+        # Hold the final quota read so the stop call cannot claim the result.
+        release = threading.Event()
+        usage = self.fake.usage
+
+        def delayed(who):
+            release.wait(10)
+            return usage(who)
+
+        self.fake.usage = delayed
+        stop = {"job_id": job["job_id"], "stop": True, "wait_seconds": 0}
+        try:
+            self.assertEqual(pool.said("chatgpt_job_status", stop)["status"], "running")
+        finally:
+            release.set()
+        self.wait_unclaimed(pool, job, "stopped")
+        self.fake.hold.set()
+        same = pool.said("chatgpt_ask", ask, 40)
+        self.assertEqual((same["job_id"], same["status"]), (job["job_id"], "stopped"))
+
+    def test_provider_refusal_after_dispatch_is_never_replayed(self):
+        self.add("work", "b")
+        self.fake.answers = [429]
+        args = {"account_order": ["default", "work"], "prompt": "one attempt"}
+        error = self.client.refused("chatgpt_ask", args, 40)
+        self.assertEqual(self.fake.askers(), ["a"])
+        self.assertIn("job_id", error)
+        self.assertIn("quota", error)
 
     def test_a_used_up_limit_moves_nothing_to_another_account(self):
         self.fake.used_by = {"b": 100}

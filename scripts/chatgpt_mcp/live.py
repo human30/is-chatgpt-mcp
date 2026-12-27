@@ -18,7 +18,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Optional
 
-from .codex import Codex, Connection, RpcFailed
+from .codex import Codex, Connection, Measurement, RpcFailed
 from .mcp_stdio import ToolError
 
 _ANSWER_WAIT_S = 45.0
@@ -44,6 +44,9 @@ class LiveCall:
         self.lines: list[dict[str, Any]] = []
         self._token = secrets.token_urlsafe(24)
         self._connection: Optional[Connection] = None
+        self._included_only = bool(about.get("included_only"))
+        self._measurement: Optional[Measurement] = None
+        self.quota: dict[str, Any] = {"status": "pending"}
         self._thread_id = ""
         self._turn_id = ""
         self._answer = ""
@@ -65,8 +68,13 @@ class LiveCall:
                 raise ToolError("This voice chat was already started once.")
             self._thread_id = "starting"
         try:
-            self._codex.require_plan()
             connection = self._connection = self._codex.connect()
+            measurement = Measurement(self._codex, self._included_only)
+            with self._changed:
+                if self.status == "ended":
+                    measurement.cancel()
+                    raise ToolError("This voice chat has ended.")
+                self._measurement = measurement
             self._thread_id = self._prepare(connection)
             connection.watch(self._thread_id, self._event)
             order = {
@@ -149,6 +157,11 @@ class LiveCall:
                 except (RpcFailed, ToolError):
                     pass  # Already over on that side.
             connection.watch(thread_id, None)
+        if connection and self._measurement:
+            self.quota = self._measurement.finish(connection)
+            self._measurement = None
+        else:
+            self.quota = {"status": "not_started"}
         # The page needs a moment to read that it is over and to hang up.
         later = threading.Timer(5.0, self.close)
         later.daemon = True

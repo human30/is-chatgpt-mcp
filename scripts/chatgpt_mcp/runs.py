@@ -12,7 +12,7 @@ import time
 from collections import OrderedDict
 from typing import Any, Callable, Optional
 
-from .codex import Codex, Connection, RpcFailed
+from .codex import Codex, Connection, Measurement, RpcFailed
 from .mcp_stdio import Call, ToolError
 
 MAX_RUNNING = 4
@@ -38,6 +38,7 @@ class Conversation:
         self.id = f"talk-{secrets.token_hex(4)}"
         self.connection, self.thread_id, self.model = connection, thread_id, model
         self.busy = False
+        self.included_only = False
 
 
 class Run:
@@ -49,6 +50,7 @@ class Run:
         images: int,
         keep: Callable[["Run"], None],
         about: dict[str, Any],
+        measurement: Measurement,
     ):
         self.id = f"{kind}-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
         self.kind, self.key, self.talk, self.about = kind, key, talk, about
@@ -67,6 +69,9 @@ class Run:
         self.delivered = False
         self.finished_at = 0.0
         self.done = threading.Event()
+        self._measurement = measurement
+        self._finishing = threading.Lock()
+        self.quota: dict[str, Any] = {"status": "pending"}
         self._keep = keep
         self._said: list[tuple[str, str]] = []
         self._trouble = ""
@@ -75,7 +80,7 @@ class Run:
     # -- events, always from the connection's one reader thread --
 
     def watch(self, method: str, params: dict[str, Any]) -> None:
-        if self.done.is_set():
+        if self._finishing.locked():
             return
         if method == "closed":
             self._finish("failed", "Codex stopped in the middle of it.")
@@ -168,14 +173,23 @@ class Run:
             self._finish("failed", why or "Codex gave no reason.")
 
     def _finish(self, status: str, reason: str) -> None:
+        if not self._finishing.acquire(blocking=False):
+            return
         try:
             self._keep(self)  # Results reach the disk even when nobody waits any more.
         except (OSError, ToolError) as exc:
             reason = f"{reason} The result could not be saved: {exc}".strip()
-        self.status, self.reason = status, reason
         self.finished_at = time.time()
-        self.talk.busy = False
-        self.done.set()
+        # The reader delivering turn/completed must be free to receive the RPC reply.
+        threading.Thread(target=self._measure, args=(status, reason), daemon=True).start()
+
+    def _measure(self, status: str, reason: str) -> None:
+        try:
+            self.quota = self._measurement.finish(self.talk.connection)
+        finally:
+            self.status, self.reason = status, reason
+            self.talk.busy = False
+            self.done.set()
 
 
 def _why(error: Any) -> str:
@@ -247,31 +261,37 @@ class Runs:
         params: dict[str, Any],
         *,
         images: int = 0,
+        included_only: bool = False,
+        continued: Optional[Conversation] = None,
         keep: Callable[[Run], None] = lambda run: None,
         **about: Any,
     ) -> Run:
         """Start one turn, or hand back the same request that is running or was never fetched."""
         with self._lock:
-            for run in reversed(self._runs.values()):
-                fresh = time.time() - run.created < KEEP_UNCLAIMED_S
-                if run.key == key and fresh and not run.delivered:
-                    if run.status in ("running", "completed"):
-                        return run
+            existing = self.unclaimed(key)
+            if existing:
+                return existing
             running = [run for run in self._runs.values() if run.status == "running"]
             if len(running) >= MAX_RUNNING:
                 raise ToolError(
                     f"{MAX_RUNNING} ChatGPT jobs are already going. Wait for one to finish; "
                     "chatgpt_job_status lists them."
                 )
-            self.codex.require_plan()
-            talk = open_talk()
-            if talk.busy:
+            if continued and continued.busy:
                 raise ToolError("That conversation is still answering. Wait for it to finish.")
-            run = Run(kind, key, talk, images, keep, about)
+            measurement = Measurement(self.codex, included_only)
+            try:
+                talk = continued or open_talk()
+            except Exception:
+                measurement.cancel()
+                raise
+            run = Run(kind, key, talk, images, keep, about, measurement)
+            talk.included_only = included_only
             talk.busy = True
             self._runs[run.id] = run
             while len(self._runs) > _KEEP_RUNS:
-                self._runs.pop(next(iter(self._runs)))
+                oldest = next(r.id for r in self._runs.values() if r.done.is_set())
+                self._runs.pop(oldest)
         talk.connection.watch(talk.thread_id, run.watch)
         try:
             answer = talk.connection.request(method, {"threadId": talk.thread_id, **params}, 60)
@@ -284,6 +304,16 @@ class Runs:
         else:
             run.turn_id = run.turn_id or str((answer.get("turn") or {}).get("id") or "")
         return run
+
+    def unclaimed(self, key: str) -> Optional[Run]:
+        with self._lock:
+            for run in reversed(self._runs.values()):
+                if run.key != key or run.delivered:
+                    continue
+                fresh = time.time() - run.finished_at < KEEP_UNCLAIMED_S
+                if run.status == "running" or fresh:
+                    return run
+        return None
 
     def find(self, run_id: str) -> Optional[Run]:
         with self._lock:

@@ -83,6 +83,7 @@ class FakeChatGPT:
     def __init__(self):
         self.answers, self.seen, self.images = [], [], 0
         self.used, self.credits = 12, True
+        self.reset_at = int(time.time()) + 600
         self.used_by = {}  # Accounts whose limit differs from ``used``.
         self.refused = {}  # Sign-ins that ChatGPT turns away, with its words.
         self.signed_out = []
@@ -185,7 +186,7 @@ class FakeChatGPT:
         used = self.used_by.get(who, self.used)
         full = used >= 100
         window = {"used_percent": used, "limit_window_seconds": 18000,
-                  "reset_after_seconds": 600, "reset_at": int(time.time()) + 600}  # fmt: skip
+                  "reset_after_seconds": 600, "reset_at": self.reset_at}  # fmt: skip
         week = {**window, "used_percent": 40, "limit_window_seconds": 604800}
         limit = {"allowed": not full, "limit_reached": full, "primary_window": window,
                  "secondary_window": week}  # fmt: skip

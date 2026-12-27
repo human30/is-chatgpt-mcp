@@ -80,11 +80,13 @@ class CallTest(CodexCase):
         self.assertIn("web__run", self.reach(self.fake.asked()[0]))
         self.assertIn("Look up the weather", json.dumps(self.fake.asked()[0]))
         self.assertEqual(len(json.loads(visit(page, "state")[1])["lines"]), 3)
+        self.fake.used = 16
         self.assertEqual(json.loads(visit(page, "end", "POST")[1])["status"], "ended")
         self.assertTrue(self.fake.left_call.wait(10))
         target = os.path.join(self.folder, "talk.txt")
         said, facts = self.answer("chatgpt_live_status", {"save_to": target})
         self.assertEqual((facts["status"], self.read(target).decode()), ("ended", words))
+        self.assertEqual(facts["quota"]["primary"]["delta_pp"], 4)
 
     def test_refused_call(self):
         self.fake.pick_up = lambda offer: None

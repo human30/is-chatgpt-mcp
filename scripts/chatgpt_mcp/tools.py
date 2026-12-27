@@ -9,10 +9,11 @@ import re
 import struct
 import threading
 import time
+from contextlib import nullcontext
 from typing import Any, Callable, Optional
 
 from .accounts import DEFAULT, Account, Accounts, describe
-from .codex import Connection, windows
+from .codex import Connection, PlanExhausted, plan_state, windows
 from .files import Outputs, data_url, extension, load_media, sniff, stamp
 from .live import LiveCall, open_in_browser
 from .mcp_stdio import Call, Tool, ToolError, text
@@ -107,8 +108,32 @@ def _efforts(model: dict[str, Any]) -> list[str]:
     ]
 
 
+def _tiers(model: dict[str, Any]) -> list[str]:
+    tiers = ["default"]
+    ids = [t.get("id") for t in model.get("serviceTiers") or [] if isinstance(t, dict)]
+    if "priority" in ids or (not ids and "fast" in (model.get("additionalSpeedTiers") or [])):
+        tiers.append("priority")
+    return tiers
+
+
+def _tier(model: dict[str, Any], args: dict[str, Any]) -> str:
+    tier = args.get("service_tier", "")
+    if tier == "fast":
+        tier = "priority"
+    if tier and tier not in _tiers(model):
+        raise ToolError(f"{model['model']} does not offer {tier}. Check chatgpt_models.")
+    return tier
+
+
 def _takes(model: dict[str, Any], kind: str) -> bool:
     return kind in (model.get("inputModalities") or ["text", "image"])
+
+
+class _AccountError(ToolError):
+    """The actual owner is known, even if another account found the job."""
+
+    def __init__(self, account: Account, error: ToolError):
+        super().__init__(f"{error} (Account: {account.name}.)")
 
 
 class Toolbox:
@@ -117,6 +142,7 @@ class Toolbox:
         self.outputs = Outputs(self.settings.output_dir)
         self._live: list[LiveCall] = []
         self._live_lock = threading.Lock()
+        self._pool_lock = threading.Lock()
 
     def close(self) -> None:
         for call in self._live:
@@ -125,16 +151,38 @@ class Toolbox:
 
     # -- accounts ----------------------------------------------------------------------
 
-    def on_account(self, handler: Handler) -> Callable[[dict[str, Any], Call], Any]:
+    def on_account(
+        self, handler: Handler, *, pooled: bool = False
+    ) -> Callable[[dict[str, Any], Call], Any]:
         """Give a tool the one account it works with, and name that account in its errors."""
 
         def run(args: dict[str, Any], call: Call) -> Any:
+            if "account" in args:
+                _required_text(args, "account")
+            if args.get("account_order") and (args.get("account") or args.get("conversation")):
+                raise ToolError("account_order cannot be used with account or conversation.")
+            order = args.get("account_order", self.settings.account_order) if pooled else []
+            if order and not args.get("account") and not args.get("conversation"):
+                pool = self.accounts.pool(order)
+                names = [a.name for a in pool]
+                errors = []
+                for account in pool:
+                    call.check()
+                    try:
+                        return handler(account, {**args, "_pool": names}, call)
+                    except PlanExhausted as exc:
+                        errors.append(f"{account.name}: {exc}")
+                    except _AccountError:
+                        raise
+                    except ToolError as exc:
+                        raise _AccountError(account, exc) from None
+                raise ToolError("No included quota left. " + " ".join(errors))
             account = self._account(args)
             try:
                 return handler(account, args, call)
             except ToolError as exc:
                 if self.accounts.several():
-                    raise ToolError(f"{exc} (Account: {account.name}.)") from None
+                    raise _AccountError(account, exc) from None
                 raise
 
         return run
@@ -260,14 +308,15 @@ class Toolbox:
             rules.append(f"Instructions for the answer:\n{args['system']}")
 
         def open_talk() -> Conversation:
-            if talk:
-                return talk
             if args.get("web"):
                 return self._locked(account, model["model"], "\n\n".join(rules), web=True)
             return self._sealed(account, model["model"], "\n\n".join(rules))
 
         ext = "json" if args.get("json_schema") else "md"
-        return self._go(account, "ask", args, raws, open_talk, turn, call, ext=ext, talking=True)
+        return self._go(
+            account, "ask", args, raws, open_talk, turn, call, model=model, ext=ext, talking=True,
+            continued=talk,
+        )
 
     def _media(self, args: dict[str, Any]) -> tuple[list[dict[str, str]], list[bytes]]:
         found, raws = [], []
@@ -307,6 +356,7 @@ class Toolbox:
             lambda: self._sealed(account, model["model"], TRANSCRIBE_RULES),
             turn,
             call,
+            model=model,
             ext="txt",
         )
 
@@ -328,6 +378,7 @@ class Toolbox:
             lambda: self._sealed(account, model["model"], DECIDE_RULES),
             turn,
             call,
+            model=model,
             ext="json",
             questions=args["questions"],
         )
@@ -363,6 +414,7 @@ class Toolbox:
             lambda: self._locked(account, model["model"], rules, image_generation=True),
             turn,
             call,
+            model=model,
             images=count,
             ext="png",
         )
@@ -388,9 +440,10 @@ class Toolbox:
             "review",
             args,
             [time.strftime("%Y%m%d%H%M").encode()],  # The code may have changed since.
-            lambda: self._in_folder(account, folder, model["model"]),
+            lambda: self._in_folder(account, folder, model["model"], _tier(model, args)),
             {"target": target, "delivery": "inline"},
             call,
+            model=model,
             method="review/start",
         )
 
@@ -415,10 +468,13 @@ class Toolbox:
             lambda: self._in_folder(account, folder, model["model"]),
             turn,
             call,
+            model=model,
             edits=edit,
         )
 
-    def _in_folder(self, account: Account, folder: str, model: str) -> Conversation:
+    def _in_folder(
+        self, account: Account, folder: str, model: str, tier: str = ""
+    ) -> Conversation:
         # Starting with write access would make Codex mark the folder as trusted in the user's
         # settings, so the thread starts read-only and only the turn may get more.
         return account.runs.open(
@@ -426,13 +482,16 @@ class Toolbox:
             cwd=folder,
             sandbox="read-only",
             developerInstructions=CODE_RULES,
+            # review/start has no turn override. Its thread is single-use.
+            **({"serviceTier": tier} if tier else {}),
             config=account.codex.locked(folder, shell_tool=True),
         )
 
     # -- live voice --------------------------------------------------------------------
 
     def start_live(self, account: Account, args: dict[str, Any], call: Call) -> Any:
-        account.codex.require_plan()
+        pool = args.get("_pool", [])
+        account.codex.require_plan(included_only=bool(pool))
         model = self._model(account, None)["model"]
         web = bool(args.get("web"))
         rules = LIVE_RULES
@@ -469,12 +528,14 @@ class Toolbox:
                 "minutes": minutes,
                 "account": account.name,
                 "shown_account": self._whose(account).get("account", ""),
+                "included_only": bool(pool),
             }
             live = LiveCall(account.codex, prepare, about)
             self._live = [*self._live[-9:], live]
         opened = args.get("open_browser", True) and open_in_browser(live.url)
         return {
             **self._whose(account),
+            **({"skipped_accounts": pool[:pool.index(account.name)]} if pool else {}),
             "live_id": live.id,
             "page": live.url,
             "opened_in_browser": bool(opened),
@@ -500,6 +561,7 @@ class Toolbox:
         elif state["reason"]:
             facts["reason"] = state["reason"]
         facts["seconds"] = state["seconds"]
+        facts["quota"] = live.quota
         said = live.transcript()
         if said and (args.get("save_to") or len(said) > INLINE_CHARS):
             plan = self.outputs.plan(args.get("save_to"), stamp("chatgpt-live"))
@@ -512,7 +574,7 @@ class Toolbox:
     # -- free look-ups -----------------------------------------------------------------
 
     def usage(self, args: dict[str, Any], call: Call) -> Any:
-        if args.get("account") or not self.accounts.several():
+        if "account" in args or not self.accounts.several():
             return self.on_account(self._usage)(args, call)
         rows = []
         for name in self.accounts.names():
@@ -520,7 +582,16 @@ class Toolbox:
                 rows.append(self._usage(self.accounts.get(name), args, call))
             except ToolError as exc:
                 rows.append({"account": name, "problem": str(exc)})
-        return {"accounts": rows, "used_when_none_is_named": DEFAULT}
+        if not self.settings.account_order:
+            return {"accounts": rows, "used_when_none_is_named": DEFAULT}
+        order = [a.name for a in self.accounts.pool(self.settings.account_order)]
+        states = {r["account"]: r.get("included_quota") for r in rows}
+        first = next((n for n in order if states.get(n) != "exhausted"), None)
+        return {
+            "accounts": rows,
+            "account_order": order,
+            "next_account": first if states.get(first) == "available" else None,
+        }
 
     def _usage(self, account: Account, args: dict[str, Any], call: Call) -> Any:
         codex, who = account.codex, account.codex.account()
@@ -530,6 +601,7 @@ class Toolbox:
             **({"account": account.name, **describe(who)} if self.accounts.several() else {}),
             "plan": main.get("planType") or who.get("planType"),
             "limits": windows(main),
+            "included_quota": plan_state(limits),
         }
         others = {}
         for name, bucket in (limits.get("rateLimitsByLimitId") or {}).items():
@@ -563,6 +635,8 @@ class Toolbox:
             row = {"model": model["model"], "about": model.get("description")}
             row["takes"] = model.get("inputModalities") or ["text", "image"]
             row["reasoning_efforts"] = _efforts(model)
+            row["service_tiers"] = _tiers(model)
+            row["default_service_tier"] = model.get("defaultServiceTier")
             if model.get("isDefault"):
                 row["default"] = True
             rows.append(row)
@@ -601,32 +675,57 @@ class Toolbox:
         params: dict[str, Any],
         call: Call,
         *,
+        model: dict[str, Any],
         method: str = "turn/start",
         ext: str = "md",
         images: int = 0,
         talking: bool = False,
+        continued: Optional[Conversation] = None,
         **about: Any,
     ) -> Any:
         plan = self.outputs.plan(args.get("save_to"), stamp(f"chatgpt-{kind}"))
+        tier = _tier(model, args)
+        if tier and method == "turn/start":
+            params["serviceTierForTurn"] = tier
         ignored = ("wait_seconds", "preview", "account")
         asked = {name: value for name, value in args.items() if name not in ignored}
-        run = account.runs.start(
-            kind,
-            fingerprint(kind, asked, *raws),
-            open_talk,
-            method,
-            params,
-            images=images,
-            keep=self._keep,
-            plan=plan,
-            ext=ext,
-            save="save_to" in args,
-            talking=talking,
-            asked=str(args.get("prompt") or args.get("task") or args.get("audio") or "")[:120],
-            **about,
-        )
+        pool = args.get("_pool", [])
+        key = fingerprint(kind, asked, *raws)
+        # The preferred account can recover while the original job is still running.
+        # Serialize only lookup + submission, never the wait for the answer.
+        with self._pool_lock if pool else nullcontext():
+            for owner in self.accounts.opened() if pool else ():
+                if owner.name in pool and (existing := owner.runs.unclaimed(key)):
+                    account, run = owner, existing
+                    break
+            else:
+                run = account.runs.start(
+                    kind,
+                    key,
+                    open_talk,
+                    method,
+                    params,
+                    images=images,
+                    keep=self._keep,
+                    plan=plan,
+                    ext=ext,
+                    save="save_to" in args,
+                    talking=talking,
+                    continued=continued,
+                    requested_service_tier=tier,
+                    pool=pool,
+                    included_only=bool(pool) or bool(continued and continued.included_only),
+                    skipped_accounts=pool[:pool.index(account.name)] if pool else [],
+                    asked=str(args.get("prompt") or args.get("task") or args.get("audio") or "")[:120],
+                    **about,
+                )
         account.runs.wait(run, args.get("wait_seconds", WAIT_S), call)
-        return self._report(account, run, bool(args.get("preview")))
+        try:
+            return self._report(account, run, bool(args.get("preview")))
+        except ToolError as exc:
+            if pool:
+                raise _AccountError(account, exc) from None
+            raise
 
     def _keep(self, run: Run) -> None:
         plan, ext = run.about["plan"], run.about["ext"]
@@ -649,7 +748,10 @@ class Toolbox:
             account.runs.forget(run.talk)
         if run.status == "failed":
             half = f"\nWhat it said until then:\n{run.text[:HEAD_CHARS]}" if run.text else ""
-            raise ToolError(f"ChatGPT did not finish this: {run.reason}{half}")
+            receipt = {"job_id": run.id, "account": account.name, "quota": run.quota}
+            raise ToolError(
+                f"ChatGPT did not finish this: {run.reason}{half}\n{json.dumps(receipt, ensure_ascii=False)}"
+            )
         if run.about["talking"]:
             facts["conversation"] = run.talk.id
         if run.images:
@@ -670,10 +772,15 @@ class Toolbox:
 
 def _public(run: Run) -> dict[str, Any]:
     facts: dict[str, Any] = {"job_id": run.id, "status": run.status}
+    facts["quota"] = run.quota
+    if run.about.get("pool"):
+        facts["skipped_accounts"] = run.about["skipped_accounts"]
     if run.about.get("asked"):
         facts["asked"] = run.about["asked"]
     if not run.wanted_images:
         facts["model"] = run.model
+    if run.about.get("requested_service_tier"):
+        facts["requested_service_tier"] = run.about["requested_service_tier"]
     if run.tokens:
         facts["tokens"] = run.tokens
     if run.pages:
@@ -826,10 +933,18 @@ def build(box: Toolbox) -> list[Tool]:
     wait = _whole("How long to wait here; after that you get a job_id. Default 540.", 0, 540)
     model = _string("Model ID from chatgpt_models. Default: the best fit.")
     effort = _string("How hard to think, such as low, medium or high; chatgpt_models lists them.")
-    account = _string(
-        "Which ChatGPT account to use, by its registered name. Only when the user asks for one; "
-        "never pick another because a limit is used up. Default: the computer's Codex sign-in."
+    tier = _choice(
+        "Speed for this job only. fast (priority) may use more quota. Omit for Codex settings.",
+        "default", "fast", "priority",
     )
+    order = {
+        "type": "array",
+        "items": {"type": "string"},
+        "minItems": 1,
+        "description": "Only for a new job: user-approved account names in preference order. "
+        "Skip exhausted plans before starting. Never combine with account or conversation.",
+    }
+    account = _string("Pin to one registered account, overriding any configured order.")
     preview = _flag("Also put the pictures themselves into the answer when under 1 MB each.")
     return [
         Tool(
@@ -854,10 +969,12 @@ def build(box: Toolbox) -> list[Tool]:
                 },
                 "conversation": _string("ID from an earlier answer, to go on from there."),
                 "account": account,
+                "account_order": order,
+                "service_tier": tier,
                 "save_to": SAVE_TO,
                 "wait_seconds": wait,
             },
-            box.on_account(box.ask),
+            box.on_account(box.ask, pooled=True),
             required=("prompt",),
         ),
         Tool(
@@ -872,10 +989,12 @@ def build(box: Toolbox) -> list[Tool]:
                 "speakers": _flag("Mark who speaks as Speaker 1, Speaker 2. A guess, by voice."),
                 "model": model,
                 "account": account,
+                "account_order": order,
+                "service_tier": tier,
                 "save_to": SAVE_TO,
                 "wait_seconds": wait,
             },
-            box.on_account(box.transcribe),
+            box.on_account(box.transcribe, pooled=True),
             required=("audio",),
         ),
         Tool(
@@ -911,10 +1030,12 @@ def build(box: Toolbox) -> list[Tool]:
                 },
                 "model": model,
                 "account": account,
+                "account_order": order,
+                "service_tier": tier,
                 "save_to": SAVE_TO,
                 "wait_seconds": wait,
             },
-            box.on_account(box.decide),
+            box.on_account(box.decide, pooled=True),
             required=("input", "questions"),
         ),
         Tool(
@@ -932,11 +1053,13 @@ def build(box: Toolbox) -> list[Tool]:
                 "n": _whole("How many pictures. Default 1.", 1, 4),
                 "transparent": _flag("Make the background transparent. Default false."),
                 "account": account,
+                "account_order": order,
+                "service_tier": tier,
                 "save_to": SAVE_TO,
                 "preview": preview,
                 "wait_seconds": wait,
             },
-            box.on_account(box.generate_image),
+            box.on_account(box.generate_image, pooled=True),
             required=("prompt",),
         ),
         Tool(
@@ -951,10 +1074,12 @@ def build(box: Toolbox) -> list[Tool]:
                 "commit": _string("Review this commit."),
                 "model": model,
                 "account": account,
+                "account_order": order,
+                "service_tier": tier,
                 "save_to": SAVE_TO,
                 "wait_seconds": wait,
             },
-            box.on_account(box.review_code),
+            box.on_account(box.review_code, pooled=True),
             required=("folder",),
         ),
         Tool(
@@ -976,10 +1101,12 @@ def build(box: Toolbox) -> list[Tool]:
                 "model": model,
                 "reasoning_effort": effort,
                 "account": account,
+                "account_order": order,
+                "service_tier": tier,
                 "save_to": SAVE_TO,
                 "wait_seconds": wait,
             },
-            box.on_account(box.code_task),
+            box.on_account(box.code_task, pooled=True),
             required=("folder", "task"),
             destructive=True,
         ),
@@ -996,8 +1123,9 @@ def build(box: Toolbox) -> list[Tool]:
                 "max_minutes": _whole("It ends by itself after this. Default 10.", 1, 60),
                 "open_browser": _flag("Open the page in the user's browser. Default true."),
                 "account": account,
+                "account_order": order,
             },
-            box.on_account(box.start_live),
+            box.on_account(box.start_live, pooled=True),
         ),
         Tool(
             "chatgpt_live_status",

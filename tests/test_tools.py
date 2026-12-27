@@ -48,6 +48,22 @@ class TextTest(CodexCase):
         for part in ("MOO", self.folder):
             self.assertNotIn(part, json.dumps(sent))
 
+    def test_fast_is_for_one_turn_only(self):
+        models = self.client.said("chatgpt_models")["models"]
+        default = next(m for m in models if m.get("default"))
+        self.assertIn("priority", default["service_tiers"])
+        _, first = self.answer("chatgpt_ask", {"prompt": "one", "service_tier": "fast"})
+        self.assertEqual(first["requested_service_tier"], "priority")
+        follow = {"prompt": "two", "conversation": first["conversation"]}
+        self.answer("chatgpt_ask", follow)
+        self.answer("chatgpt_ask", {**follow, "service_tier": "default"})
+        sent = self.fake.asked()
+        self.assertEqual(sent[0].get("service_tier"), "priority")
+        self.assertNotEqual(sent[1].get("service_tier"), "priority")
+        self.assertNotEqual(sent[2].get("service_tier"), "priority")
+        self.client.refused("chatgpt_ask", {**follow, "service_tier": "wrong"})
+        self.assertEqual(len(self.fake.asked()), 3)
+
     def test_follow_up_remembers(self):
         self.fake.answers = [[says("Blue.")], [says("Because.")]]
         _, facts = self.answer("chatgpt_ask", {"prompt": "Which colour?"})
@@ -214,6 +230,17 @@ class JobTest(CodexCase):
         self.assertEqual(said, "Hello from the fake.")
         self.assertEqual(len(self.fake.asked()), 1)
 
+    def test_overlapping_jobs_do_not_claim_each_others_quota(self):
+        self.fake.hold.clear()
+        jobs = [self.client.said("chatgpt_ask", {"prompt": p, "wait_seconds": 0}, 40)
+                for p in ("one", "two")]
+        self.fake.used = 16
+        self.fake.hold.set()
+        for job in jobs:
+            _, facts = self.answer("chatgpt_job_status", {"job_id": job["job_id"]})
+            self.assertEqual(facts["quota"]["primary"]["status"], "overlap")
+            self.assertIsNone(facts["quota"]["primary"]["delta_pp"])
+
     def test_stop_and_too_many(self):
         self.fake.hold.clear()
         jobs = [
@@ -242,6 +269,29 @@ class JobTest(CodexCase):
 
 
 class PlanTest(CodexCase):
+    def test_job_measures_when_it_finishes_not_when_polled(self):
+        self.fake.hold.clear()
+        job = self.client.said("chatgpt_ask", {"prompt": "slow", "wait_seconds": 0}, 40)
+        self.fake.used = 15
+        self.fake.hold.set()
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            recent = self.client.said("chatgpt_job_status")["recent_jobs"][0]
+            if recent["status"] == "completed":
+                break
+            time.sleep(0.1)
+        self.fake.used = 21
+        _, facts = self.answer("chatgpt_job_status", {"job_id": job["job_id"]})
+        quota = facts["quota"]
+        self.assertEqual(quota, recent["quota"])
+        self.assertEqual(quota["primary"]["before_percent"], 12)
+        self.assertEqual(quota["primary"]["after_percent"], 15)
+        self.assertEqual(quota["primary"]["delta_pp"], 3)
+        self.assertEqual(quota["primary"]["minutes"], 300)
+        self.assertEqual(quota["secondary"]["delta_pp"], 0)
+        self.assertEqual(quota["secondary"]["status"], "unchanged")
+        self.assertEqual(len(self.fake.asked()), 1)
+
     def test_usage_and_models(self):
         facts = self.client.said("chatgpt_usage")
         self.assertEqual(facts["plan"], "pro")
@@ -341,7 +391,10 @@ class CodeTest(CodexCase):
             "overall_confidence_score": 0.9,
         }
         self.fake.answers = [[says(json.dumps(verdict))], [says(json.dumps(verdict))]]
-        said, _ = self.answer("chatgpt_review_code", {"folder": self.project})
+        said, _ = self.answer(
+            "chatgpt_review_code", {"folder": self.project, "service_tier": "priority"}
+        )
+        self.assertEqual(self.fake.asked()[0].get("service_tier"), "priority")
         self.assertIn("One problem.", said)
         self.assertIn("Wrong number", said)
         self.answer("chatgpt_review_code", {"folder": self.project, "base_branch": "main"})
