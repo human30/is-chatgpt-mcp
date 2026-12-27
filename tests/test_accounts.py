@@ -227,14 +227,23 @@ class ApartTest(AccountsCase):
 
 
 class SettingsTest(unittest.TestCase):
+    def test_read_only_files_are_deleted_too(self):
+        folder = tempfile.mkdtemp()
+        os.mkdir(os.path.join(folder, "pack"))
+        with open(os.path.join(folder, "pack", "a.idx"), "w"):
+            pass
+        os.chmod(os.path.join(folder, "pack", "a.idx"), stat.S_IREAD)
+        accounts._delete(folder)
+        self.assertFalse(os.path.exists(folder))
+
     def test_a_new_account_keeps_sign_ins_where_the_user_does(self):
         with tempfile.TemporaryDirectory() as home:
-            self.assertEqual(accounts.first_settings(home), "")
+            plain = accounts.first_settings(home)
+            self.assertEqual(plain, "[features]\nplugins = false\n")
             with open(os.path.join(home, "config.toml"), "w") as handle:
                 handle.write('model = "x"\ncli_auth_credentials_store = "keyring"\n[a]\nb = 1\n')
-            self.assertEqual(
-                accounts.first_settings(home), 'cli_auth_credentials_store = "keyring"\n'
-            )
+            kept = 'cli_auth_credentials_store = "keyring"\n'
+            self.assertEqual(accounts.first_settings(home), kept + plain)
 
 
 if __name__ == "__main__":

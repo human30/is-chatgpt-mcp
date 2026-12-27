@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import threading
 import time
 import unicodedata
@@ -52,14 +53,19 @@ class _SignIn:
 
 
 def first_settings(home: str) -> str:
-    """The settings a new account starts with: where the user lets Codex keep sign-ins."""
+    """The settings a new account starts with.
+
+    Sign-ins are kept where the user lets Codex keep them. Codex's plugin catalogue stays off,
+    because it is never used here and would be downloaded once more for every account.
+    """
+    settings = "[features]\nplugins = false\n"
     try:
         with open(os.path.join(home, "config.toml"), encoding="utf-8") as handle:
             top = re.split(r"(?m)^\s*\[", handle.read(), maxsplit=1)[0]
     except (OSError, UnicodeDecodeError):
-        return ""
+        return settings
     found = re.search(r"(?m)^\s*cli_auth_credentials_store\s*=\s*[\"'](\w+)[\"']", top)
-    return f'cli_auth_credentials_store = "{found.group(1)}"\n' if found else ""
+    return (f'cli_auth_credentials_store = "{found.group(1)}"\n' if found else "") + settings
 
 
 class Accounts:
@@ -315,5 +321,13 @@ def _delete(folder: str) -> None:
         shutil.rmtree(folder, ignore_errors=True)
         if not os.path.exists(folder):
             return
-        time.sleep(0.3)  # Windows lets go of a stopped program's files a little later.
+        # Codex keeps Git packs here, and Windows doesn't delete a read-only file. It also lets go
+        # of a stopped program's files a little later.
+        for path, _, files in os.walk(folder):
+            for name in files:
+                try:
+                    os.chmod(os.path.join(path, name), stat.S_IREAD | stat.S_IWRITE)
+                except OSError:
+                    pass
+        time.sleep(0.3)
     raise ToolError(f"{folder} could not be deleted. The user can delete it by hand.")

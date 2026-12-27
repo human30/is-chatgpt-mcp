@@ -275,6 +275,7 @@ check_for_update_on_startup = false
 {more}
 [features]
 enable_request_compression = false
+plugins = false
 [model_providers.mock]
 name = "mock"
 base_url = "{here}/backend-api/codex"
