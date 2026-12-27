@@ -16,6 +16,9 @@ import threading
 import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.request import ProxyHandler, build_opener
 
 VERSION = "0.180.0"  # The Codex version these tests were written against.
 ANSWER_SDP = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n"
@@ -79,7 +82,10 @@ def runs(command):
 class FakeChatGPT:
     def __init__(self):
         self.answers, self.seen, self.images = [], [], 0
-        self.used, self.credits, self.delay = 12, True, 0.0
+        self.used, self.credits = 12, True
+        self.used_by = {}  # Accounts whose limit differs from ``used``.
+        self.refused = {}  # Sign-ins that ChatGPT turns away, with its words.
+        self.signed_out = []
         self.hold = threading.Event()
         self.hold.set()
         self.spoken = []  # Events of the live voice, sent as soon as Codex joins the call.
@@ -106,22 +112,28 @@ class FakeChatGPT:
                 except OSError:
                     pass  # Codex was stopped in the meantime.
 
+            def who(self):
+                return self.headers.get("chatgpt-account-id") or "a"
+
             def do_GET(self):
                 if "/live/" in self.path and self.headers.get("Upgrade"):
                     fake.talk(self)
                 elif "accounts/check" in self.path:
-                    account = {"id": "a", "workspace_backend_origin": "https://chatgpt.com",
+                    account = {"id": self.who(), "workspace_backend_origin": "https://chatgpt.com",
                                "account_routing_override": "NO_CONSTRAINT"}  # fmt: skip
                     self.reply(200, {"accounts": [account]})
                 elif self.path.endswith("/usage"):
-                    self.reply(200, fake.usage())
+                    self.reply(200, fake.usage(self.who()))
                 else:
                     self.reply(404, {"error": "unknown"})
 
             def do_POST(self):
                 raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if self.path.startswith("/oauth/"):
+                    self.reply(*fake.sign_in(self.path, raw.decode()))
+                    return
                 body = json.loads(raw)
-                fake.seen.append((self.path, body))
+                fake.seen.append((self.path, body, self.who()))
                 if self.path.endswith("/responses"):
                     fake.hold.wait(30)
                     self.reply(*fake.respond())
@@ -143,6 +155,7 @@ class FakeChatGPT:
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
+        self.address = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def close(self):
@@ -168,15 +181,16 @@ class FakeChatGPT:
         lines = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
         return 200, lines.encode(), "text/event-stream"
 
-    def usage(self):
-        full = self.used >= 100
-        window = {"used_percent": self.used, "limit_window_seconds": 18000,
+    def usage(self, who="a"):
+        used = self.used_by.get(who, self.used)
+        full = used >= 100
+        window = {"used_percent": used, "limit_window_seconds": 18000,
                   "reset_after_seconds": 600, "reset_at": int(time.time()) + 600}  # fmt: skip
         week = {**window, "used_percent": 40, "limit_window_seconds": 604800}
         limit = {"allowed": not full, "limit_reached": full, "primary_window": window,
                  "secondary_window": week}  # fmt: skip
         money = {"has_credits": self.credits, "unlimited": False, "balance": "12.50"}
-        return {"plan_type": "pro", "rate_limit": limit, "credits": money}
+        return {"account_id": who, "plan_type": "pro", "rate_limit": limit, "credits": money}
 
     def talk(self, request):
         """The side line on which Codex follows a live call: a WebSocket that only sends."""
@@ -206,14 +220,53 @@ class FakeChatGPT:
         return self.sent("/responses")
 
     def sent(self, path):
-        return [body for where, body in list(self.seen) if path in where]
+        return [body for where, body, _ in list(self.seen) if path in where]
+
+    def askers(self):
+        """The accounts that the model requests came from, in order."""
+        return [who for path, _, who in list(self.seen) if path.endswith("/responses")]
+
+    # -- signing in --
+
+    def sign_in(self, path, raw):
+        """OpenAI's side of the sign-in: the code that a test gives is the account's name."""
+        if path == "/oauth/revoke":
+            self.signed_out.append(json.loads(raw)["token"])
+            return 200, {}
+        form = parse_qs(raw)
+        who = form.get("code", [""])[0]
+        if form["grant_type"] != ["authorization_code"]:
+            return 400, {"error": "unsupported"}  # Codex also asks for an API key here.
+        token = _token(who)
+        return 200, {"id_token": token, "access_token": token, "refresh_token": f"made-up-{who}"}
+
+    def visit(self, page, who):
+        """What the browser does once the user picked the account ``who`` on the page."""
+        asked = parse_qs(urlparse(page).query)
+        answer = {"code": who}
+        if who in self.refused:
+            answer = {"error": "access_denied", "error_description": self.refused[who]}
+        back = asked["redirect_uri"][0] + "?" + urlencode({**answer, "state": asked["state"][0]})
+        opener = build_opener(ProxyHandler({}))
+        try:
+            opener.open(back, timeout=20).read()
+        except HTTPError:
+            pass  # Codex shows its own page about the refusal.
+        return asked
+
+    def environment(self):
+        """Points Codex's sign-in at this server instead of OpenAI's."""
+        return {
+            "CODEX_APP_SERVER_LOGIN_ISSUER": self.address,
+            "CODEX_REVOKE_TOKEN_URL_OVERRIDE": self.address + "/oauth/revoke",
+            "CODEX_REFRESH_TOKEN_URL_OVERRIDE": self.address + "/oauth/token",
+        }
 
     # -- Codex's own folder --
 
-    def codex_home(self, folder, more="", sign_in="chatgpt"):
-        os.makedirs(folder, exist_ok=True)
-        here = f"http://127.0.0.1:{self.server.server_address[1]}"
-        config = f"""
+    def settings(self, more=""):
+        here = self.address
+        return f"""
 model_provider = "mock"
 chatgpt_base_url = "{here}/backend-api/"
 experimental_realtime_ws_base_url = "{here}/v1"
@@ -222,6 +275,7 @@ check_for_update_on_startup = false
 {more}
 [features]
 enable_request_compression = false
+plugins = false
 [model_providers.mock]
 name = "mock"
 base_url = "{here}/backend-api/codex"
@@ -232,13 +286,17 @@ supports_standalone_web_search = true
 request_max_retries = 0
 stream_max_retries = 0
 """
+
+    def codex_home(self, folder, more="", sign_in="chatgpt"):
+        os.makedirs(folder, exist_ok=True)
+        config = self.settings(more)
         with open(os.path.join(folder, "config.toml"), "w", encoding="utf-8") as handle:
             handle.write(config)
         if sign_in == "none":
             return folder
         auth = {"auth_mode": "apikey", "OPENAI_API_KEY": "sk-made-up"}
         if sign_in == "chatgpt":
-            token = _token()
+            token = _token("a")
             tokens = {"id_token": token, "access_token": token, "refresh_token": "made-up",
                       "account_id": "a"}  # fmt: skip
             now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -249,10 +307,10 @@ stream_max_retries = 0
         return folder
 
 
-def _token():
+def _token(who):
     """An unsigned token, shaped like the ones Codex reads its plan from."""
-    about = {"chatgpt_plan_type": "pro", "chatgpt_user_id": "u", "chatgpt_account_id": "a"}
-    claims = {"email": "nobody@example.com", "https://api.openai.com/auth": about,
+    about = {"chatgpt_plan_type": "pro", "chatgpt_user_id": who, "chatgpt_account_id": who}
+    claims = {"email": f"{who}-person@example.com", "https://api.openai.com/auth": about,
               "exp": int(time.time()) + 86400}  # fmt: skip
     parts = ({"alg": "none", "typ": "JWT"}, claims, {"unsigned": True})
     raw = [base64.urlsafe_b64encode(json.dumps(p).encode()).rstrip(b"=").decode() for p in parts]

@@ -3,7 +3,7 @@
   "name": "chatgpt",
   "displayName": "ChatGPT Bridge",
   "description": "Ask ChatGPT, make images, transcribe recordings, talk live and review code on your own ChatGPT plan, through the Codex client on your computer.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "suggestedPrompts": [
     "ChatGPT 구독 한도가 얼마나 남았어?",
     "ChatGPT로 비 오는 서울 골목 그림을 그려줘",

@@ -43,6 +43,9 @@ const note = text => { $("note").textContent = text; };
 $("title").textContent = say.title; $("go").textContent = say.go;
 $("mute").textContent = say.mute; $("end").textContent = say.end; note(say.ready);
 let peer, mic, over = false;
+fetch("state").then(answer => answer.json()).then(state => {
+  if (state.account) $("title").textContent += " · " + state.account;
+}).catch(() => {});
 
 function hangUp(text) {
   if (over) return;

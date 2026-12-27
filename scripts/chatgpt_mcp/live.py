@@ -34,6 +34,8 @@ class LiveCall:
         self._codex, self._prepare = codex, prepare
         self.id = f"live-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
         self.instructions = about["instructions"]
+        self.account = str(about.get("account") or "")
+        self._shown_account = about.get("shown_account") or ""
         self.max_seconds = about["minutes"] * 60
         self.status = "waiting"  # waiting -> talking -> ended
         self.reason = ""
@@ -176,6 +178,7 @@ class LiveCall:
             "reason": self.reason,
             "seconds": int(seconds),
             "limit": self.max_seconds,
+            "account": self._shown_account,
             "lines": [{"role": x["role"], "text": x["text"]} for x in self.lines],
         }
 

@@ -47,6 +47,7 @@ git clone https://github.com/human30/chatgpt-mcp ~/.gemini/config/plugins/chatgp
 | 오래 걸리는 일 확인하기 | `chatgpt_job_status` | 안 써요 |
 | 남은 한도와 추가 크레딧 보기 | `chatgpt_usage` | 안 써요 |
 | 쓸 수 있는 모델 보기 | `chatgpt_models` | 안 써요 |
+| 다른 ChatGPT 계정 등록하기, 지우기 | `chatgpt_add_account`, `chatgpt_remove_account` | 안 써요 |
 
 이미지는 Free 요금제에서는 안 돼요. 한도 비율은 2026-12-26에 [OpenAI 요금 문서](https://learn.chatgpt.com/docs/pricing)에서 확인했어요.
 
@@ -54,11 +55,33 @@ git clone https://github.com/human30/chatgpt-mcp ~/.gemini/config/plugins/chatgp
 
 MCP는 소리를 실어 나를 수 없어요. 그래서 부르면 내 컴퓨터에서만 열리는 작은 창이 브라우저에 떠요. **시작**을 누르고 마이크를 허용하면 ChatGPT와 바로 말해요. 끝나면 Antigravity가 오간 말을 글로 읽고 이어서 일해요. 기본 10분이 지나거나 창을 닫으면 저절로 끝나요.
 
+## 계정 여러 개 쓰기
+
+지금 Codex에 로그인된 계정이 `default`예요. 계정이 하나면 아무것도 안 해도 되고, 달라지는 것도 없어요.
+
+1. Antigravity에게 "ChatGPT 계정을 work라는 이름으로 하나 더 등록해줘"라고 해요.
+2. OpenAI 로그인 창이 열리면 **추가할 계정**을 골라 로그인해요. 비밀번호는 OpenAI 화면에만 넣어요.
+3. 셋째 계정도 이름만 바꿔서 똑같이 해요. 이름은 한글도 돼요.
+
+등록한 뒤에는 "work 계정으로 그려줘"처럼 이름을 불러서 골라요. 이름을 안 부르면 `default`를 써요. "계정별 한도 보여줘"라고 하면 계정마다 남은 한도가 나오고, 답마다 어느 계정을 썼는지 적혀요.
+
+- **한도가 차도 다른 계정으로 저절로 넘어가지 않아요.** 멈추고 언제 풀리는지만 알려 줘요. [OpenAI 약관](https://openai.com/policies/row-terms-of-use/)이 사용 한도를 피해 가는 걸 금지하기 때문이에요.
+- **계정끼리 섞이지 않아요.** 계정마다 Codex 폴더와 프로그램을 따로 쓰고, 대화와 작업은 시작한 계정에만 남아요. 이미 등록한 계정으로 또 로그인하면 등록하지 않고 알려 줘요.
+- **OpenAI가 막을 수 있어요.** OpenAI는 한 기기에서 쓸 수 있는 유료 개인 계정(Go, Plus, Pro) 수를 제한하는데, 몇 개인지는 밝히지 않아요. `Device limit reached`가 나오면 그 계정은 이 컴퓨터에서 못 쓰고, 다른 계정에서 로그아웃해도 풀린다는 보장이 없어요. 자세한 건 [OpenAI 도움말](https://help.openai.com/en/articles/20001559-understanding-card-and-device-limits-in-chatgpt)에 있어요.
+- **로그인은 `~/.chatgpt-mcp/accounts` 안에 계정별로 저장돼요.** 로그인 정보가 든 폴더이니 남에게 보내거나 레포에 올리지 마세요. `~/.codex/AGENTS.md`의 지시는 `default`에만 들어가요.
+
+로그인 창이 안 열리면 터미널에서 직접 해도 돼요.
+
+```bash
+mkdir -p ~/.chatgpt-mcp/accounts/work
+CODEX_HOME=~/.chatgpt-mcp/accounts/work codex login
+```
+
 ## OpenAI 문서에 있는 길과 아직 아닌 길
 
 | 기능 | Codex의 어느 기능을 쓰나요 | 상태 |
 | --- | --- | --- |
-| 질문, 웹 검색, 이미지, 리뷰, 코드 일, 한도, 모델 | [App Server](https://learn.chatgpt.com/docs/app-server) | 문서에 있어요 |
+| 질문, 웹 검색, 이미지, 리뷰, 코드 일, 한도, 모델, 로그인 | [App Server](https://learn.chatgpt.com/docs/app-server) | 문서에 있어요 |
 | 받아쓰기, 녹음 듣기 | App Server의 `audio` 입력 | 프로그램에는 있는데 문서에는 아직 없어요 |
 | 라이브 | App Server의 `thread/realtime` | OpenAI가 실험 기능으로 표시했어요 |
 
@@ -78,7 +101,7 @@ MCP는 소리를 실어 나를 수 없어요. 그래서 부르면 내 컴퓨터�
 ## 한도와 계정을 지키는 방법
 
 - **구독만 써요.** 시작하기 전에 Codex가 ChatGPT로 로그인돼 있는지 확인하고, API 키 로그인이면 아무것도 시작하지 않아요. 환경 변수의 `OPENAI_API_KEY`도 Codex에 넘기지 않아요.
-- **추가 크레딧은 꺼 뒀어요.** 구독 한도가 다 차면 Codex는 돈 주고 산 크레딧을 이어서 쓸 수 있어요. 이 서버는 그 앞에서 멈춰요. 쓰고 싶으면 `CHATGPT_MCP_ALLOW_CREDITS=on`으로 바꿔요. 이미 시작한 일이 도는 중에 한도가 차면, 그 일은 크레딧을 쓸 수 있어요.
+- **추가 크레딧은 모든 계정에서 꺼 뒀어요.** 구독 한도가 다 차면 Codex는 돈 주고 산 크레딧을 이어서 쓸 수 있어요. 이 서버는 그 앞에서 멈춰요. 쓰고 싶으면 `CHATGPT_MCP_ALLOW_CREDITS=on`으로 바꿔요. 이미 시작한 일이 도는 중에 한도가 차면, 그 일은 크레딧을 쓸 수 있어요.
 - **로그인 정보를 읽지 않아요.** 공식 `codex` 명령과 대화할 뿐이고, 토큰은 Codex만 알아요.
 - **같은 일을 두 번 시키지 않아요.** 시간이 넘어가도 하던 일은 계속되고, 같은 요청이 오면 그 결과를 줘요. Antigravity를 끄면 하던 일도 멈춰요.
 - **질문은 내 컴퓨터를 못 봐요.** 질문, 받아쓰기, 이미지, 라이브에는 파일도 명령도 주지 않아요. Codex에 연결해 둔 다른 MCP 서버와 훅, 스킬도 꺼요.
@@ -111,11 +134,12 @@ stdio MCP를 지원하는 앱이면 이렇게 넣어요. 시간 제한 설정이
 | --- | --- |
 | `CHATGPT_MCP_OUTPUT_DIR` | 결과를 저장할 폴더. 기본은 `~/.chatgpt-mcp/outputs`, 플러그인에서는 플러그인 데이터 폴더. |
 | `CHATGPT_MCP_CODEX` | `codex` 명령의 위치. 흔한 설치 위치와 PATH는 알아서 찾아요. |
+| `CHATGPT_MCP_ACCOUNTS_DIR` | 더 등록한 계정의 로그인을 둘 폴더. 기본은 `~/.chatgpt-mcp/accounts`. |
 | `CHATGPT_MCP_ALLOW_CREDITS` | `on`이면 한도가 다 찬 뒤 추가 크레딧을 써요. 기본은 꺼짐. |
 
 ## 코드
 
-`scripts/chatgpt_mcp`에 있어요. `codex.py`는 Codex와의 연결, `runs.py`는 작업 하나하나, `live.py`와 `live.html`은 라이브 창, `tools.py`는 도구예요. `mcp_stdio.py`(MCP 프로토콜)와 `files.py`(파일 보호)는 Codex를 몰라서 다른 MCP 서버로 그대로 복사할 수 있어요.
+`scripts/chatgpt_mcp`에 있어요. `codex.py`는 Codex와의 연결, `accounts.py`는 계정, `runs.py`는 작업 하나하나, `live.py`와 `live.html`은 라이브 창, `tools.py`는 도구예요. `mcp_stdio.py`(MCP 프로토콜)와 `files.py`(파일 보호)는 Codex를 몰라서 다른 MCP 서버로 그대로 복사할 수 있어요.
 
 ```bash
 python3 -m unittest discover -s tests

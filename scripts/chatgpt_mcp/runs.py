@@ -10,7 +10,7 @@ import secrets
 import threading
 import time
 from collections import OrderedDict
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 from .codex import Codex, Connection, RpcFailed
 from .mcp_stdio import Call, ToolError
@@ -208,6 +208,10 @@ class Runs:
                 self.forget(old)
         return talk
 
+    def has_talk(self, talk_id: Any) -> bool:
+        with self._lock:
+            return talk_id in self._talks
+
     def talk(self, talk_id: str) -> Conversation:
         with self._lock:
             talk = self._talks.get(talk_id)
@@ -281,15 +285,9 @@ class Runs:
             run.turn_id = run.turn_id or str((answer.get("turn") or {}).get("id") or "")
         return run
 
-    def get(self, run_id: str) -> Run:
+    def find(self, run_id: str) -> Optional[Run]:
         with self._lock:
-            run = self._runs.get(run_id)
-        if run is None:
-            raise ToolError(
-                f"No job {run_id} is known here. Jobs last only while this server runs; "
-                "chatgpt_job_status lists them."
-            )
-        return run
+            return self._runs.get(run_id)
 
     def recent(self) -> list[Run]:
         with self._lock:

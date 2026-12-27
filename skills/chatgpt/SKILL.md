@@ -1,6 +1,6 @@
 ---
 name: chatgpt
-description: How to use the ChatGPT tools well. Use when the user asks ChatGPT, GPT or Codex (지피티, 챗지피티, 코덱스) for an answer, a web search, a picture (이미지, 그림), a transcript (받아쓰기, STT), a decision (판단, 디시전), a code review or code change, a live voice chat (라이브, 음성 대화), or how much of the ChatGPT plan's limit is left (한도, 쿼터, 사용량).
+description: How to use the ChatGPT tools well. Use when the user asks ChatGPT, GPT or Codex (지피티, 챗지피티, 코덱스) for an answer, a web search, a picture (이미지, 그림), a transcript (받아쓰기, STT), a decision (판단, 디시전), a code review or code change, a live voice chat (라이브, 음성 대화), how much of the ChatGPT plan's limit is left (한도, 쿼터, 사용량), or to register or pick one of several ChatGPT accounts (계정 등록, 계정 추가, 다른 계정으로).
 ---
 
 # ChatGPT
@@ -23,6 +23,8 @@ limits of the ChatGPT plan, not money and never an API key.
 | A job that took too long for one call | `chatgpt_job_status` | no |
 | How much of the limit is left | `chatgpt_usage` | no |
 | Which models there are | `chatgpt_models` | no |
+| To register a further ChatGPT account of their own | `chatgpt_add_account` | no |
+| To sign a registered account out here | `chatgpt_remove_account` | no |
 
 ## Limit
 
@@ -32,6 +34,23 @@ limits of the ChatGPT plan, not money and never an API key.
   default is the plan's strongest model.
 - When a call times out, the job goes on. Repeat the *same* call or use `chatgpt_job_status` to
   get its result; neither uses the limit twice.
+
+## Accounts
+
+The account `default` is the Codex sign-in the computer already has. Others have the name the user
+gave them; `chatgpt_usage` lists all of them.
+
+- To add one, ask for a short name if the user gave none, call `chatgpt_add_account`, and tell them
+  to pick the *other* account on OpenAI's page. They type the password there, never in the chat.
+  If the answer says it is still waiting, call it again with the same name.
+- Pass `account` only when the user names an account, and keep to it for that piece of work. A
+  conversation stays with the account it started on.
+- When there are several, say which account an answer came from.
+- A used-up limit is where the work stops: tell the user when it resets. Never move the work to
+  another account for that reason and don't suggest it, because OpenAI forbids getting around
+  limits.
+- `Device limit reached` comes from OpenAI: that paid account can't be used on this computer. Pass
+  it on, and don't try the sign-in again.
 
 ## Files
 
