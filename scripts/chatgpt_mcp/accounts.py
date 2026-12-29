@@ -17,6 +17,7 @@ import time
 import unicodedata
 from typing import Any, Callable, Optional
 
+from .statusline import save_limits
 from .codex import Codex, RpcFailed, Settings
 from .mcp_stdio import Call, ToolError
 from .runs import Runs
@@ -280,6 +281,7 @@ class Accounts:
             account.codex.close()
             self._open.pop(account.name, None)
             _delete(self._folder(account.name))
+        save_limits(account.name, {"rateLimits": {}})
         return {"account": account.name, "status": "removed", "left": self.names()}
 
     def close(self) -> None:

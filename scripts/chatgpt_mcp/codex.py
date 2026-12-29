@@ -21,6 +21,7 @@ from typing import Any, Callable, Optional
 from . import __version__
 from .mcp_stdio import ToolError
 from .quota import compare
+from .statusline import save_limits
 
 INSTALL = "https://learn.chatgpt.com/docs/codex/cli"
 # A gateway set as Codex's default provider would bill somebody else, so it is never used.
@@ -307,6 +308,8 @@ class Measurement:
         finally:
             self.cancel()
         before, self.before = self.before, {}
+        if after:
+            save_limits(self.codex.name, after)
         return compare(before, after, self.overlap)
 
 
@@ -430,6 +433,7 @@ class Codex:
         if fresh or not limits or time.monotonic() - read_at > _LIMITS_FOR_S:
             limits = self.ask("account/rateLimits/read")
             self._limits = (time.monotonic(), limits)
+            save_limits(self.name, limits)
         return limits
 
     def require_plan(self, included_only: bool = False) -> dict[str, Any]:

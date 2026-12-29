@@ -40,6 +40,7 @@ class Conversation:
         self.connection, self.thread_id, self.model = connection, thread_id, model
         self.busy = False
         self.included_only = False
+        self.can_continue = False
 
 
 class Run:
@@ -53,7 +54,7 @@ class Run:
         about: dict[str, Any],
         measurement: Measurement,
     ):
-        self.id = f"{kind}-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
+        self.id = f"{kind}-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(8)}"
         self.kind, self.key, self.talk, self.about = kind, key, talk, about
         self.created = time.time()
         self.model = talk.model
@@ -71,7 +72,13 @@ class Run:
         self.finished_at = 0.0
         self.done = threading.Event()
         self._measurement = measurement
-        self._activity = Activity()
+        self._activity = Activity(about.get("origin"))
+        self._messages: list[dict[str, str]] = []
+        self._partial = ""
+        self._message_lock = threading.Lock()
+        self._steer_lock = threading.Lock()
+        if about.get("message"):
+            self._message("user", about.pop("message"))
         self._finishing = threading.Lock()
         self.quota: dict[str, Any] = {"status": "pending"}
         self._keep = keep
@@ -88,6 +95,9 @@ class Run:
             self._finish("failed", "Codex stopped in the middle of it.")
         elif method == "turn/started":
             self.turn_id = str((params.get("turn") or {}).get("id") or self.turn_id)
+        elif method == "item/agentMessage/delta":
+            with self._message_lock:
+                self._partial = (self._partial + str(params.get("delta") or ""))[-24000:]
         elif method == "item/completed":
             item = params.get("item")
             if isinstance(item, dict):
@@ -108,8 +118,10 @@ class Run:
         kind = item.get("type")
         if kind == "agentMessage" and item.get("text"):
             self._said.append((str(item.get("phase") or ""), str(item["text"])))
+            self._message("assistant", str(item["text"]))
         elif kind == "exitedReviewMode" and item.get("review"):
             self._said.append(("final_answer", str(item["review"])))
+            self._message("assistant", str(item["review"]))
         elif kind == "webSearch":
             action = item.get("action")
             url = action.get("url") if isinstance(action, dict) else None
@@ -144,6 +156,43 @@ class Run:
         if self.wanted_images and len(self.images) >= self.wanted_images:
             # Everything is here. Ending now saves the model's closing words and extra pictures.
             threading.Thread(target=self.stop, daemon=True).start()
+
+    def _message(self, role: str, value: str) -> None:
+        # Public utterances only: no tool arguments, reasoning, system text or media bytes.
+        with self._message_lock:
+            if role == "assistant":
+                self._partial = ""
+            self._messages.append({"role": role, "text": value[:24000] + ("…" if len(value) > 24000 else "")})
+            if len(self._messages) > 60:
+                self._messages.pop(0)
+
+    def messages(self) -> list[dict[str, str]]:
+        with self._message_lock:
+            items = self._messages.copy()
+            if self._partial:
+                items.append({"role": "assistant", "text": self._partial})
+            return items
+
+    @property
+    def can_steer(self) -> bool:
+        return (self.kind in ("ask", "code") and bool(self.turn_id)
+                and not self._stopping and not self._finishing.locked())
+
+    def steer(self, instruction: str) -> None:
+        if not instruction.strip() or len(instruction) > 4000:
+            raise ToolError("Give a non-empty instruction up to 4000 characters.")
+        with self._steer_lock:
+            if not self.can_steer:
+                raise ToolError("This job is not accepting instructions. No new turn was started.")
+            try:
+                self.talk.connection.request("turn/steer", {
+                    "threadId": self.talk.thread_id,
+                    "expectedTurnId": self.turn_id,
+                    "input": [{"type": "text", "text": instruction}],
+                }, timeout=10)
+            except (RpcFailed, ToolError):
+                raise ToolError("Codex did not confirm the instruction. Check before retrying.") from None
+            self._message("steer", instruction)
 
     def stop(self) -> None:
         """Ask Codex to end the turn. What it already made is kept."""
@@ -232,7 +281,7 @@ class Runs:
     def talk(self, talk_id: str) -> Conversation:
         with self._lock:
             talk = self._talks.get(talk_id)
-        if talk is None or talk.connection.closed.is_set():
+        if talk is None or not talk.can_continue or talk.connection.closed.is_set():
             raise ToolError(
                 f"The conversation {talk_id} is gone: they last only while this server runs. "
                 "Start a new one and put what matters into the prompt."
@@ -289,6 +338,7 @@ class Runs:
                 measurement.cancel()
                 raise
             run = Run(kind, key, talk, images, keep, about, measurement)
+            talk.can_continue = kind == "ask"
             talk.included_only = included_only
             talk.busy = True
             self._runs[run.id] = run

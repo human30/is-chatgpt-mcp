@@ -1,22 +1,156 @@
 <!doctype html>
-<html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ChatGPT Jobs</title>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ChatGPT 작업</title>
 <style>
-:root{color-scheme:light dark;--line:#89958e55;--dim:light-dark(#506059,#a1b3aa);--green:light-dark(#006951,#70ddb3)}
-body{margin:0 auto;padding:18px;max-width:800px;background:var(--color-background-primary,Canvas);color:var(--color-text-primary,CanvasText);font:15px/1.55 'Apple SD Gothic Neo','Malgun Gothic',sans-serif}
-header,summary,footer,nav{display:flex;align-items:center;gap:12px;justify-content:space-between}h1{font-size:21px;margin:0;letter-spacing:-.5px}
-small,footer,p{color:var(--dim);font-size:13px}nav{margin:18px 0 0;justify-content:start;border-bottom:1px solid var(--line)}
-button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;padding:8px;min-height:44px}button[aria-pressed=true]{color:var(--green);box-shadow:inset 0 -2px}button:hover,summary:hover{background:#82968c18}
-summary{cursor:pointer;padding:13px 0;list-style:none}summary::-webkit-details-marker{display:none}summary span{flex:1;min-width:0;overflow-wrap:anywhere}summary small{display:block}summary:after{content:'＋'}details[open] summary:after{content:'−'}details{border-bottom:1px solid var(--line);padding-bottom:3px}details p{margin:0 0 12px;white-space:pre-line;overflow-wrap:anywhere}b{font-size:13px;font-weight:600}time{font:13px ui-monospace,monospace}footer{margin-top:15px;flex-wrap:wrap}.running{color:var(--green)}.failed,.stop,#warning{color:light-dark(#aa3327,#ff9488)}.stop{border:1px solid var(--line);border-radius:7px;margin-bottom:10px}#empty{padding:28px 0}
+:root {
+  color-scheme:light dark;
+  --ink:var(--color-text-primary,light-dark(#192420,#e8eeeb));
+  --paper:var(--color-background-primary,light-dark(#fff,#171b1a));
+  --muted:var(--color-text-secondary,light-dark(#57655f,#a9b7b1));
+  --line:var(--color-border-tertiary,light-dark(#dae2de,#38413e));
+  --wash:color-mix(in srgb,var(--ink) 4%,var(--paper));
+  --green:light-dark(#006a51,#74dfba); --red:light-dark(#ad3329,#ff9b8e);
+  --tint:color-mix(in srgb,var(--green) 9%,var(--paper));
+}
+* {box-sizing:border-box;min-width:0}
+[hidden] {display:none!important}
+body {margin:auto;padding:16px 20px;max-width:960px;background:var(--paper);color:var(--ink);font:14px/1.5 var(--font-sans,'Apple SD Gothic Neo','Malgun Gothic',sans-serif);font-variant-numeric:tabular-nums;overflow-wrap:anywhere;word-break:keep-all}
+button,select,textarea {font:inherit;color:inherit;border:1px solid var(--line);background:var(--paper);border-radius:7px}
+button,select,summary {cursor:pointer}
+button {padding:6px 11px;font-size:13px;font-weight:600;white-space:nowrap}
+button:hover:not(:disabled),select:hover,summary:hover {background:var(--wash)}
+button:disabled {opacity:.5;cursor:default}
+:focus-visible {outline:2px solid var(--green);outline-offset:2px}
+h1,p {margin:0}
+h1 {font-size:20px;letter-spacing:-.6px;margin-bottom:4px}
+small,footer,#stamp,.ids,.note,.window,.quota-head,.notice {font-size:12px;color:var(--muted)}
+header,nav,footer,.quota-head,.tools,.window>div,.title {display:flex;align-items:center;gap:8px}
+header,footer,.window>div {justify-content:space-between}
+header {gap:14px;margin-bottom:12px}
+#stamp {display:flex;align-items:center;gap:6px}
+#stamp:before,.status:before {content:'';width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
+#stamp.live:before,.running:before {background:var(--green);box-shadow:0 0 0 3px var(--tint)}
+aside {width:min(62%,370px);display:grid;grid-template-columns:1fr 1fr;gap:5px 18px}
+.quota-head {grid-column:1/-1;gap:6px;white-space:nowrap}
+.quota-head strong {color:var(--ink)}
+#account {max-width:45%;padding:3px 5px;text-overflow:ellipsis}
+#age {margin-left:auto}
+.window b {font-size:14px;color:var(--ink)}
+.window.low b,.failed,.stop,.error,#warning {color:var(--red)}
+.track {height:4px;background:var(--line);border-radius:2px;margin:3px 0 4px;overflow:hidden}
+.track i {height:100%;background:var(--green)}
+.low i {background:var(--red)}
+nav,details {border-bottom:1px solid var(--line)}
+nav button {background:none;border:0;color:var(--muted);min-height:40px;border-radius:0}
+nav button[aria-pressed=true] {color:var(--green);box-shadow:inset 0 -2px}
+#reload {margin-left:auto;display:flex;gap:5px;align-items:center;padding-inline:6px;font-weight:500}
+#warning:not(:empty),.notice:not(:empty) {margin-top:9px;font-size:13px}
+#empty {padding:36px 0;color:var(--muted);text-align:center}
+summary {display:grid;grid-template-columns:62px minmax(0,1fr) auto 62px 12px;gap:12px;align-items:center;padding:13px 6px;list-style:none}
+summary::-webkit-details-marker {display:none}
+summary:after {content:'';width:6px;height:6px;border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(45deg);margin-bottom:3px}
+[open] summary:after {transform:rotate(225deg);margin:3px 0 0}
+.status {display:flex;gap:7px;align-items:center;color:var(--muted);font-size:13px;font-weight:600}
+.status.running,.steer b {color:var(--green)}
+.status.failed {color:var(--red)}
+.status.completed:before {background:none;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);width:4px;height:8px;border-radius:0;margin:0 1px 3px}
+.title {flex-wrap:wrap;gap:0 8px}
+.title span {font-size:13px;color:var(--muted)}
+.model,.source small {display:block}
+code,time {font:12px/1.5 var(--font-mono,ui-monospace,monospace)}
+.source {min-width:112px}
+.source code {font-weight:600}
+time {text-align:right;font-size:13px}
+.panel {padding:0 6px 14px}
+.ids {display:flex;gap:2px 14px;flex-wrap:wrap;margin-bottom:8px}
+.thread {background:var(--wash);border:1px solid var(--line);border-radius:9px;padding:12px 14px;max-height:clamp(180px,46vh,480px);overflow:auto;scrollbar-gutter:stable}
+.message+.message {margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
+.message b {display:block;font-size:12px;margin-bottom:4px;color:var(--muted)}
+.message.assistant b {color:var(--ink)}
+.message.steer b {color:var(--green)}
+.message p {white-space:pre-wrap;line-height:1.65;word-break:normal}
+.note {margin:6px 0 0}
+textarea {display:block;resize:vertical;width:100%;min-height:64px;padding:9px 11px;margin-top:12px}
+.tools {margin-top:9px;justify-content:space-between;flex-wrap:wrap}
+button.send {background:var(--green);border-color:var(--green);color:var(--paper)}
+button.send:hover:not(:disabled) {background:var(--green);filter:brightness(.94)}
+.stop.armed {background:var(--red);border-color:var(--red);color:var(--paper)}
+.stop.armed:hover {background:var(--red)}
+footer {margin-top:12px;flex-wrap:wrap}
+@media(max-width:610px) {
+  body {padding:12px}
+  header {display:block;margin-bottom:5px}
+  header>div {display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+  h1 {font-size:18px;margin:0}
+  aside {margin-top:10px;width:100%;gap:3px 14px}
+  .quota-head {flex-wrap:wrap}
+  summary {grid-template-columns:56px minmax(0,1fr) auto 10px;gap:5px 8px;padding:12px 2px}
+  summary:after {grid-column:4;grid-row:1}
+  .source {grid-row:2;grid-column:2/5;min-width:0}
+  .source small {display:inline;margin-right:6px}
+  .panel {padding-inline:2px}
+  .thread {padding:10px}
+  button,#account {min-height:44px}
+  nav {gap:2px}
+  nav button {padding-inline:7px}
+  textarea {font-size:16px}
+}
+@media(max-width:350px) {
+  #reload span {display:none}
+  .quota-head {white-space:normal}
+  summary {grid-template-columns:1fr auto 12px}
+  summary:after {grid-column:3}
+  .job {grid-row:2;grid-column:1/-1}
+  .source {grid-row:3;grid-column:1/-1}
+}
 </style>
-<header><h1>ChatGPT 작업</h1><button id="reload">새로고침 ↻</button></header>
-<nav><button aria-pressed="true" id="all">전체</button><button id="active" aria-pressed="false">실행 중</button></nav>
-<p id="warning" role="alert"></p><main></main><p id="empty">연결 중…</p>
-<footer><span>이 서버의 일반 작업 · 최근 종료 10건</span><span id="stamp" role="status"></span></footer>
+<header>
+  <div><h1>ChatGPT 작업</h1><span id="stamp">연결 중…</span></div>
+  <aside aria-label="계정별 남은 한도">
+    <div class="quota-head"><strong>남은 한도</strong><select id="account" aria-label="한도 확인 계정" hidden></select><span id="age">시점 미상</span></div>
+    <div class="window"><div><span>기본</span><b>미확인</b></div><div class="track"><i></i></div><small></small></div>
+    <div class="window"><div><span>보조</span><b>미확인</b></div><div class="track"><i></i></div><small></small></div>
+  </aside>
+</header>
+<nav aria-label="작업 필터">
+  <button id="all" aria-pressed="true">전체</button><button id="active" aria-pressed="false">실행 중</button>
+  <button id="reload" aria-label="작업 및 선택한 계정의 한도 새로고침" title="작업 및 선택한 계정의 한도 새로고침"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 6a6 6 0 1 0-.5 5M14 2v4h-4"/></svg><span>새로고침</span></button>
+</nav>
+<p id="warning" role="alert"></p>
+<main></main>
+<p id="empty">작업을 불러오는 중…</p>
+<footer><span>이 서버의 일반 작업 · 최근 종료 10건</span><span>3초마다 자동 갱신</span></footer>
+<template id="row">
+  <details>
+    <summary>
+      <span class="status"></span>
+      <span class="job"><span class="title"><strong></strong><span></span></span><small class="model"></small></span>
+      <span class="source"><small>Antigravity 세션</small><code></code></span>
+      <time></time>
+    </summary>
+    <div class="panel">
+      <div class="ids"><span>대화 <code></code></span><span>작업 <code></code></span></div>
+      <div class="thread" tabindex="0" role="region" aria-label="선택한 작업까지의 대화"><p class="placeholder">대화를 불러오는 중…</p></div>
+      <p class="note">선택한 작업까지의 대화만 표시합니다. 비공개 추론은 표시하지 않으며 작업 결과를 수령하지 않습니다.</p>
+      <form hidden>
+        <textarea maxlength="4000" rows="2" placeholder="현재 응답에 반영할 추가 지시를 입력하세요" aria-label="현재 턴에만 보낼 추가 지시" autocomplete="off" spellcheck="false"></textarea>
+        <div class="tools"><button type="button" class="stop">작업 중단</button><button class="send" disabled>지시 보내기</button></div>
+      </form>
+      <p class="notice" role="status"></p>
+    </div>
+  </details>
+</template>
+<template id="message"><div class="message"><b></b><p dir="auto"></p></div></template>
 <script>
 'use strict';
 const $=s=>document.querySelector(s), pending=new Map(), rows=new Map();
-let seq=0, connected=false, busy=false, onlyActive=false, jobs=[], armed='', until=0;
+const labels={running:'실행 중',completed:'완료',failed:'실패',stopped:'중단'};
+const kinds={ask:'질문',decide:'판단',review:'코드 리뷰',code:'코드 작업',image:'이미지',transcribe:'받아쓰기'};
+const roles={user:'사용자',assistant:'ChatGPT',steer:'추가 지시'};
+let seq=0, connected=false, closed=false, busy=false, onlyActive=false, jobs=[], limits=[];
+function text(el,value){if(el.textContent!==value)el.textContent=value}
 function send(message){parent.postMessage({jsonrpc:'2.0',...message},'*')}
 function rpc(method,params){
   return new Promise((resolve,reject)=>{
@@ -26,78 +160,207 @@ function rpc(method,params){
     send({id,method,params});
   });
 }
+function theme(context){
+  if(['light','dark'].includes(context?.theme))document.documentElement.style.colorScheme=context.theme;
+}
 window.addEventListener('message',e=>{
   const m=e.data;
-  if(e.source!==parent||m?.jsonrpc!=='2.0')return;
-  if(m.method==='ui/resource-teardown'){connected=false;send({id:m.id,result:{}});return}
+  if(e.source!==parent||m?.jsonrpc!=='2.0'||closed)return;
+  if(m.method==='ui/resource-teardown'){
+    closed=true;connected=false;clearInterval(timer);
+    for(const finish of pending.values())finish({error:true});
+    pending.clear();send({id:m.id,result:{}});return;
+  }
+  if(m.method==='ui/notifications/host-context-changed'){theme(m.params);return}
   if(m.method||!pending.has(m.id))return;
   pending.get(m.id)(m);pending.delete(m.id);
 });
-const labels={running:'실행 중',completed:'완료',failed:'실패',stopped:'중단'};
-const kinds={ask:'질문',decide:'판단',review:'코드 리뷰',code:'코드 작업',image:'이미지',transcribe:'받아쓰기'};
-function render(){
-  const running=jobs.filter(j=>j.status==='running');
-  $('#active').textContent='실행 중 '+running.length;
-  $('#all').setAttribute('aria-pressed',String(!onlyActive));
-  $('#active').setAttribute('aria-pressed',String(onlyActive));
-  const list=onlyActive?running:jobs;
-  $('#empty').hidden=!!list.length;
-  $('#empty').textContent=onlyActive?'실행 중인 작업이 없어.':'이 서버에서 시작한 작업이 여기에 표시돼.';
-  for(const [id,row] of rows)if(!list.some(j=>j.job_id===id)){row.remove();rows.delete(id)}
-  list.forEach((j,i)=>{
-    const id=j.job_id;
-    let el=rows.get(id);
-    if(!el){
-      el=document.createElement('details');
-      el.innerHTML='<summary><b></b><span><strong></strong><small></small></span><time></time></summary><p></p><button class="stop"></button>';
-      rows.set(id,el);el.querySelector('button').onclick=()=>stopJob(id);
-    }
-    const main=$('main');if(main.children[i]!==el)main.insertBefore(el,main.children[i]||null);
-    const item=s=>el.querySelector(s);
-    item('b').className=j.status;item('b').textContent=labels[j.status]||j.status;
-    item('strong').textContent=(kinds[j.kind]||j.kind)+' · '+j.account;
-    item('small').textContent=[j.model,j.tier==='priority'?'Fast':j.tier].filter(Boolean).join(' · ');
-    item('time').textContent=Math.floor(j.seconds/60)+':'+String(j.seconds%60).padStart(2,'0');
-    const info=[id];
-    for(const w of [j.quota?.primary,j.quota?.secondary])if(w)info.push(`${w.minutes/60}시간 한도  ${w.before_percent}% → ${w.after_percent}%`);
-    item('p').textContent=info.join('\n');
-    item('button').hidden=j.status!=='running';
-    item('button').textContent=armed===id&&Date.now()<until?'다시 눌러 중단 확인':'작업 중단';
-  });
-}
 async function call(name,args){
   const result=await rpc('tools/call',{name,arguments:args});
   if(result.isError)throw Error();
-  return result;
+  return JSON.parse(result.content[0].text);
 }
-async function refresh(){
-  if(busy||!connected)return;
-  busy=true;
+function duration(minutes){
+  if(minutes%1440===0)return minutes/1440+'일';
+  if(minutes%60===0)return minutes/60+'시간';
+  return minutes+'분';
+}
+function age(at){
+  if(!Number.isFinite(at)||at<=0)return '시점 미상';
+  const seconds=Math.max(0,Date.now()/1000-at);
+  for(const [unit,label] of [[86400,'일'],[3600,'시간'],[60,'분'],[1,'초']]){
+    if(seconds>=unit)return Math.floor(seconds/unit)+label+' 전 기준';
+  }
+  return '방금 기준';
+}
+function renderLimits(){
+  const select=$('#account');
+  const accounts=[...new Set([...jobs,...limits].map(x=>x.account).filter(Boolean))];
+  const previous=select.value;
+  if(accounts.length!==select.length||accounts.some(a=>![...select.options].some(o=>o.value===a))){
+    select.replaceChildren();
+    for(const account of accounts){
+      const option=document.createElement('option');
+      option.textContent=account;select.append(option);
+    }
+    if(accounts.includes(previous))select.value=previous;
+  }
+  select.hidden=!accounts.length;
+  const limit=limits.find(l=>l.account===select.value);
+  text($('#age'),age(limit?.at));
+  document.querySelectorAll('.window').forEach((el,i)=>{
+    const w=i?limit?.secondary:limit?.primary;
+    const known=Number.isFinite(w?.left)&&w.left>=0&&w.left<=100;
+    text(el.querySelector('span'),w?.minutes>0?duration(w.minutes):i?'보조':'기본');
+    text(el.querySelector('b'),known?w.left+'%':'미확인');
+    el.classList.toggle('low',known&&w.left<=15);
+    el.querySelector('i').style.width=(known?w.left:0)+'%';
+    const reset=w?.resets_at;
+    const when=reset>0?new Date(reset*1000).toLocaleString('ko-KR',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false}):'';
+    text(el.querySelector('small'),!when?'초기화 시각 미상':reset*1000<=Date.now()?'초기화 시각 경과':when+' 초기화');
+  });
+}
+function renderMessages(row,messages){
+  const box=row.el.querySelector('.thread');
+  const follow=box.scrollHeight-box.scrollTop-box.clientHeight<16;
+  const visible=messages.filter(m=>Object.hasOwn(roles,m.role)&&typeof m.text==='string');
+  const placeholder=box.firstElementChild;
+  placeholder.hidden=!!visible.length;
+  text(placeholder,'아직 표시할 메시지가 없습니다.');
+  while(box.childElementCount>visible.length+1)box.lastElementChild.remove();
+  visible.forEach(({role,text:body},i)=>{
+    let item=box.children[i+1];
+    if(!item){item=$('#message').content.firstElementChild.cloneNode(true);box.append(item)}
+    item.className='message '+role;
+    text(item.firstElementChild,roles[role]);text(item.lastElementChild,body);
+  });
+  if(follow)box.scrollTop=box.scrollHeight;
+}
+async function readConversation(row){
+  const {el,id}=row;
+  if(!connected||row.loading||!el.open||el.hidden)return;
+  row.loading=true;
   try{
-    const data=await call('chatgpt_monitor',{});
-    jobs=JSON.parse(data.content[0].text).jobs;render();
-    $('#stamp').textContent='갱신 '+new Date().toLocaleTimeString('ko-KR');
-    $('#warning').textContent='';
-  }catch{$('#warning').textContent='갱신 실패 · 마지막으로 받은 상태를 표시하고 있어.'}
-  finally{busy=false}
+    const data=await call('chatgpt_monitor',{job_id:id});
+    if(data.job_id!==id||!Array.isArray(data.messages))throw Error();
+    if(connected&&rows.get(id)===row&&el.open&&!el.hidden){
+      renderMessages(row,data.messages);
+      text(el.querySelector('.note'),(data.truncated?'이전 메시지 일부 생략 · ':'')+row.note);
+    }
+  }catch{
+    text(el.querySelector('.placeholder'),'대화를 불러오지 못했습니다.');
+    text(el.querySelector('.note'),'대화 갱신 실패 · 자동으로 다시 시도합니다. '+row.note);
+  }finally{row.loading=false}
 }
-async function stopJob(id){
-  if(armed!==id||Date.now()>=until){armed=id;until=Date.now()+6000;render();return}
-  armed='';render();
-  try{await call('chatgpt_job_status',{job_id:id,stop:true,wait_seconds:0,monitor_only:true});await refresh()}
-  catch{$('#warning').textContent='중단 요청을 확인하지 못했어. 작업 상태를 다시 확인해 줘.'}
+function controls(row){
+  const {job,form,input,submit,stop,sending}=row;
+  form.hidden=job.status!=='running';
+  input.hidden=submit.hidden=form.hidden||job.can_steer!==true;
+  submit.disabled=sending||input.hidden||!input.value.trim();
+  stop.disabled=!!sending;
+  stop.classList.toggle('armed',!!row.armed);
+  text(stop,row.armed?'다시 눌러 중단 확인':'작업 중단');
+}
+function disarm(row){clearTimeout(row.armed);row.armed=null;controls(row)}
+async function act(row,stopping){
+  const {id,job,input,notice}=row;
+  const steer=input.value.trim();
+  if(!connected||row.sending||job.status!=='running'||(!stopping&&(!steer||job.can_steer!==true)))return;
+  if(stopping&&!row.armed){
+    row.armed=setTimeout(()=>disarm(row),6000);controls(row);return;
+  }
+  row.sending=true;disarm(row);
+  notice.classList.remove('error');text(notice,stopping?'중단 요청 중…':'지시 전송 중…');
+  try{
+    const action=stopping?{stop:true}:{steer};
+    const data=await call('chatgpt_job_status',{job_id:id,...action,wait_seconds:0,monitor_only:true});
+    if(data.job_id!==id||!data.status)throw Error();
+    if(!stopping&&input.value.trim()===steer)input.value='';
+    text(notice,stopping?'중단을 요청했습니다.':'현재 턴에 지시를 보냈습니다.');
+    if(data.status!=='running')row.job.status=data.status;
+  }catch{
+    notice.classList.add('error');
+    text(notice,stopping?'중단 여부를 확인하지 못했습니다. 작업 상태를 확인하세요.':'전송 여부를 확인하지 못했습니다. 다시 보내기 전에 대화를 확인하세요.');
+  }finally{row.sending=false;controls(row);refresh()}
+}
+function createRow(id){
+  const el=$('#row').content.firstElementChild.cloneNode(true);
+  const get=s=>el.querySelector(s);
+  const row={id,el,get,form:get('form'),input:get('textarea'),submit:get('.send'),stop:get('.stop'),notice:get('.notice'),note:get('.note').textContent};
+  el.ontoggle=()=>{if(el.open)readConversation(row);else disarm(row)};
+  row.stop.onclick=()=>act(row,true);
+  row.input.oninput=()=>disarm(row);
+  row.form.onsubmit=e=>{e.preventDefault();act(row,false)};
+  rows.set(id,row);return row;
+}
+function render(){
+  const running=jobs.filter(j=>j.status==='running').length;
+  text($('#all'),'전체 '+jobs.length);text($('#active'),'실행 중 '+running);
+  $('#all').setAttribute('aria-pressed',String(!onlyActive));
+  $('#active').setAttribute('aria-pressed',String(onlyActive));
+  $('#empty').hidden=!!(onlyActive?running:jobs.length);
+  text($('#empty'),onlyActive?'실행 중인 작업이 없습니다.':'이 서버에서 시작한 작업이 여기에 표시됩니다.');
+  const main=$('main'), ids=new Set(jobs.map(j=>j.job_id));
+  for(const [id,row] of rows)if(!ids.has(id)){clearTimeout(row.armed);row.el.remove();rows.delete(id)}
+  jobs.forEach((j,i)=>{
+    const row=rows.get(j.job_id)||createRow(j.job_id);
+    const {el,get}=row;row.job=j;
+    el.hidden=onlyActive&&j.status!=='running';
+    if(main.children[i]!==el){
+      const before=main.children[i]||null;
+      if(el.isConnected&&main.moveBefore)main.moveBefore(el,before);
+      else main.insertBefore(el,before);
+    }
+    const status=Object.hasOwn(labels,j.status)?j.status:'';
+    get('.status').className='status '+status;
+    text(get('.status'),labels[status]||'미확인');
+    text(get('strong'),kinds[j.kind]||j.kind);text(get('.title span'),j.account);
+    text(get('.model'),[j.model,j.tier==='priority'?'Fast':j.tier].filter(Boolean).join(' · '));
+    text(get('.source code'),j.origin||'미확인');
+    text(get('time'),Math.floor(j.seconds/60)+':'+String(j.seconds%60).padStart(2,'0'));
+    text(get('.ids span:first-child code'),j.conversation||'미확인');
+    text(get('.ids span:last-child code'),j.job_id);
+    controls(row);readConversation(row);
+  });
+  renderLimits();
+}
+async function refresh(manual=false){
+  if(busy||!connected)return;
+  busy=true;$('#reload').disabled=true;
+  try{
+    const args=manual?{refresh_limits:true,account:$('#account').value||'default'}:{};
+    const data=await call('chatgpt_monitor',args);
+    if(!Array.isArray(data.jobs)||!connected)throw Error();
+    jobs=data.jobs;limits=data.limits||[];render();
+    text($('#stamp'),new Date().toLocaleTimeString('ko-KR',{hour12:false})+' 갱신');
+    $('#stamp').classList.add('live');text($('#warning'),'');
+  }catch{
+    $('#stamp').classList.remove('live');
+    text($('#age'),age(limits.find(l=>l.account===$('#account').value)?.at));
+    if(!rows.size)text($('#empty'),'작업 목록을 불러올 수 없습니다.');
+    text($('#warning'),'갱신 실패 · 자동으로 다시 시도합니다.');
+  }finally{busy=false;$('#reload').disabled=false}
 }
 async function connect(){
   if(connected)return refresh();
-  if(busy)return;
+  if(busy||closed)return;
   busy=true;
   try{
-    await rpc('ui/initialize',{appInfo:{name:'ChatGPT Jobs',version:'1.0.0'},appCapabilities:{},protocolVersion:'2026-01-26'});
+    const init=await rpc('ui/initialize',{appInfo:{name:'ChatGPT Jobs',version:'1.0.0'},appCapabilities:{},protocolVersion:'2026-01-26'});
+    if(closed)return;
+    theme(init?.hostContext);
     send({method:'ui/notifications/initialized',params:{}});connected=true;
-  }catch{$('#empty').textContent='연결할 수 없어. 안티그래비티에서 다시 열어 줘.'}
+    text($('#stamp'),'첫 갱신 대기 중');
+  }catch{text($('#stamp'),'연결 실패');text($('#empty'),'연결할 수 없습니다. Antigravity에서 다시 열어 주세요.')}
   finally{busy=false}
   await refresh();
 }
-$('#all').onclick=()=>{onlyActive=false;render()};$('#active').onclick=()=>{onlyActive=true;render()};
-$('#reload').onclick=connect;setInterval(()=>{if(!document.hidden)refresh()},3000);connect();
-</script></html>
+$('#all').onclick=()=>{onlyActive=false;render()};
+$('#active').onclick=()=>{onlyActive=true;render()};
+$('#account').onchange=renderLimits;
+$('#reload').onclick=()=>connected?refresh(true):connect();
+const timer=setInterval(()=>{if(!document.hidden)refresh()},3000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()});
+connect();
+</script>
+</html>
