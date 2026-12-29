@@ -56,9 +56,11 @@ class Tool:
         read_only: bool = False,
         idempotent: bool = False,
         destructive: bool = False,
+        view: Optional[tuple[str, str]] = None,
     ):
         self.name, self.title, self.description = name, title, description
         self.handler = handler
+        self.view = view
         self.schema: dict[str, Any] = {
             "type": "object",
             "properties": properties,
@@ -75,13 +77,22 @@ class Tool:
         }
 
     def describe(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "name": self.name,
             "title": self.title,
             "description": self.description,
             "inputSchema": self.schema,
             "annotations": self.annotations,
         }
+        if self.view:
+            result["_meta"] = {
+                "ui": {"resourceUri": self.view[0]},
+                "com.google.antigravity/ui": {
+                    "entrypoints": [{"type": kind, "title": self.title}
+                                    for kind in ("aux_pane", "global")]
+                },
+            }
+        return result
 
 
 class Call:
@@ -234,6 +245,7 @@ class Server:
         self.info = {"name": name, "title": title, "version": version}
         self.instructions = instructions
         self.tools = {tool.name: tool for tool in tools}
+        self.views = {t.view[0]: t for t in tools if t.view}
         self._redact, self._drain = redact, drain
         self._out: Any = None
         self._out_lock = threading.Lock()
@@ -342,6 +354,21 @@ class Server:
         return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
     def _answer(self, method: str, params: dict[str, Any], modern: bool) -> dict[str, Any]:
+        capabilities: dict[str, Any] = {"tools": {}}
+        if self.views:
+            capabilities["resources"] = {}
+            mime = "text/html;profile=mcp-app"
+            if method == "resources/list":
+                return {"resources": [{"uri": uri, "name": tool.title, "mimeType": mime}
+                                      for uri, tool in self.views.items()]}
+            if method == "resources/templates/list":
+                return {"resourceTemplates": []}
+            if method == "resources/read":
+                uri = params.get("uri")
+                tool = self.views.get(uri) if isinstance(uri, str) else None
+                if not tool or not tool.view:
+                    raise RpcError(-32002, "Unknown resource")
+                return {"contents": [{"uri": uri, "mimeType": mime, "text": tool.view[1]}]}
         if method == "tools/list":
             listing: dict[str, Any] = {"tools": [tool.describe() for tool in self.tools.values()]}
             if modern:
@@ -350,7 +377,7 @@ class Server:
         if method == "server/discover":
             return {
                 "supportedVersions": list(MODERN_VERSIONS),
-                "capabilities": {"tools": {}},
+                "capabilities": capabilities,
                 "instructions": self.instructions,
                 "ttlMs": 3600000,
                 "cacheScope": "public",
@@ -359,7 +386,7 @@ class Server:
             asked = params.get("protocolVersion")
             return {
                 "protocolVersion": asked if asked in LEGACY_VERSIONS else LEGACY_VERSIONS[0],
-                "capabilities": {"tools": {}},
+                "capabilities": capabilities,
                 "serverInfo": self.info,
                 "instructions": self.instructions,
             }

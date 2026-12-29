@@ -10,6 +10,7 @@ import struct
 import threading
 import time
 from contextlib import nullcontext
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .accounts import DEFAULT, Account, Accounts, describe
@@ -642,6 +643,25 @@ class Toolbox:
             rows.append(row)
         return {**self._whose(account), "models": rows}
 
+    def monitor(self, args: dict[str, Any], call: Call) -> Any:
+        # Polling never claims results, contacts Codex or exposes prompt/file contents.
+        runs = [(run, owner) for owner in self.accounts.opened() for run in owner.runs.snapshot()]
+        runs.sort(key=lambda pair: (pair[0].done.is_set(), -(pair[0].finished_at or pair[0].created)))
+        jobs = []
+        finished = 0
+        for run, owner in runs:
+            if run.done.is_set():
+                finished += 1
+                if finished > 10:
+                    continue
+            jobs.append({
+                "job_id": run.id, "account": owner.name, "kind": run.kind,
+                "status": run.status, "model": run.model,
+                "seconds": int((run.finished_at or time.time()) - run.created),
+                "quota": run.quota, "tier": run.about.get("requested_service_tier"),
+            })
+        return {"jobs": jobs}
+
     def job_status(self, args: dict[str, Any], call: Call) -> Any:
         job_id = (args.get("job_id") or "").strip()
         opened = self.accounts.opened()
@@ -657,6 +677,8 @@ class Toolbox:
             if args.get("stop") and not run.done.is_set():
                 run.stop()
             account.runs.wait(run, args.get("wait_seconds", 45), call)
+            if args.get("monitor_only"):
+                return {"job_id": run.id, "status": run.status}
             return self._report(account, run, bool(args.get("preview")))
         raise ToolError(
             f"No job {job_id} is known here. Jobs last only while this server runs; "
@@ -1140,6 +1162,17 @@ def build(box: Toolbox) -> list[Tool]:
             box.live_status,
         ),
         Tool(
+            "chatgpt_monitor",
+            "ChatGPT Jobs",
+            "Open the live job monitor or list active jobs and ten recent outcomes in this "
+            "server. No prompts or answers. USES NOTHING of the limit.",
+            {},
+            box.monitor,
+            read_only=True,
+            view=("ui://is-chatgpt-mcp/jobs.html",
+                  Path(__file__).with_name("monitor.html").read_text(encoding="utf-8")),
+        ),
+        Tool(
             "chatgpt_job_status",
             "Check or fetch a job",
             "See how a job is coming along and get its text or file paths when it is done. USES "
@@ -1148,6 +1181,7 @@ def build(box: Toolbox) -> list[Tool]:
                 "job_id": _string("From another tool here."),
                 "wait_seconds": _whole("How long to wait here for the end. Default 45.", 0, 540),
                 "stop": _flag("Stop it. What it already used stays used."),
+                "monitor_only": _flag("Return only job ID and status, without claiming output."),
                 "preview": preview,
             },
             box.job_status,

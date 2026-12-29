@@ -41,6 +41,7 @@ To update, run the install command again. Without the `agy` command, clone the r
 | Review code changes | `chatgpt_review_code` | uses it |
 | Hand Codex a coding task | `chatgpt_code_task` | uses a lot |
 | Talk by voice | `chatgpt_start_live`, `chatgpt_live_status` | about $0.05 of Codex usage a minute |
+| Open the job monitor | `chatgpt_monitor` | free |
 | Fetch a job that takes long | `chatgpt_job_status` | free |
 | See the limits and extra credits | `chatgpt_usage` | free |
 | See the models | `chatgpt_models` | free |
@@ -49,6 +50,10 @@ To update, run the install command again. Without the `agy` command, clone the r
 Images don't work on the Free plan. The rates come from [OpenAI's pricing page](https://learn.chatgpt.com/docs/pricing), read on 2026-12-26.
 
 **Live voice** opens a small page in your browser, because MCP can't carry sound. Press **Start** and allow the microphone. When you are done, your agent reads what was said and carries on from there. It ends by itself after 10 minutes, or when you close the page.
+
+## ChatGPT Jobs
+
+Open **Plugins → ChatGPT Jobs** in the Antigravity App or ask to open `chatgpt_monitor` in the side panel. The Korean interface refreshes every three seconds. Expand a row for the job ID and quota; stopping requires a second click. Text-only clients can call the same tool for a snapshot. This lists running jobs and ten recent outcomes in this MCP process only, not previous sessions, other servers, live voice or native subagents. Monitoring does not fetch prompts or answers. Use `chatgpt_job_status` separately to fetch the result.
 
 ## What is documented, and what is experimental
 

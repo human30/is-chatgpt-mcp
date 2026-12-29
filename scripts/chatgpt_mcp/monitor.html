@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ChatGPT Jobs</title>
+<style>
+:root{color-scheme:light dark;--line:#89958e55;--dim:light-dark(#506059,#a1b3aa);--green:light-dark(#006951,#70ddb3)}
+body{margin:0 auto;padding:18px;max-width:800px;background:var(--color-background-primary,Canvas);color:var(--color-text-primary,CanvasText);font:15px/1.55 'Apple SD Gothic Neo','Malgun Gothic',sans-serif}
+header,summary,footer,nav{display:flex;align-items:center;gap:12px;justify-content:space-between}h1{font-size:21px;margin:0;letter-spacing:-.5px}
+small,footer,p{color:var(--dim);font-size:13px}nav{margin:18px 0 0;justify-content:start;border-bottom:1px solid var(--line)}
+button{font:inherit;color:inherit;background:none;border:none;cursor:pointer;padding:8px;min-height:44px}button[aria-pressed=true]{color:var(--green);box-shadow:inset 0 -2px}button:hover,summary:hover{background:#82968c18}
+summary{cursor:pointer;padding:13px 0;list-style:none}summary::-webkit-details-marker{display:none}summary span{flex:1;min-width:0;overflow-wrap:anywhere}summary small{display:block}summary:after{content:'＋'}details[open] summary:after{content:'−'}details{border-bottom:1px solid var(--line);padding-bottom:3px}details p{margin:0 0 12px;white-space:pre-line;overflow-wrap:anywhere}b{font-size:13px;font-weight:600}time{font:13px ui-monospace,monospace}footer{margin-top:15px;flex-wrap:wrap}.running{color:var(--green)}.failed,.stop,#warning{color:light-dark(#aa3327,#ff9488)}.stop{border:1px solid var(--line);border-radius:7px;margin-bottom:10px}#empty{padding:28px 0}
+</style>
+<header><h1>ChatGPT 작업</h1><button id="reload">새로고침 ↻</button></header>
+<nav><button aria-pressed="true" id="all">전체</button><button id="active" aria-pressed="false">실행 중</button></nav>
+<p id="warning" role="alert"></p><main></main><p id="empty">연결 중…</p>
+<footer><span>이 서버의 일반 작업 · 최근 종료 10건</span><span id="stamp" role="status"></span></footer>
+<script>
+'use strict';
+const $=s=>document.querySelector(s), pending=new Map(), rows=new Map();
+let seq=0, connected=false, busy=false, onlyActive=false, jobs=[], armed='', until=0;
+function send(message){parent.postMessage({jsonrpc:'2.0',...message},'*')}
+function rpc(method,params){
+  return new Promise((resolve,reject)=>{
+    const id=++seq;
+    const timeout=setTimeout(()=>{pending.delete(id);reject(Error())},15000);
+    pending.set(id,m=>{clearTimeout(timeout);m.error?reject(Error()):resolve(m.result)});
+    send({id,method,params});
+  });
+}
+window.addEventListener('message',e=>{
+  const m=e.data;
+  if(e.source!==parent||m?.jsonrpc!=='2.0')return;
+  if(m.method==='ui/resource-teardown'){connected=false;send({id:m.id,result:{}});return}
+  if(m.method||!pending.has(m.id))return;
+  pending.get(m.id)(m);pending.delete(m.id);
+});
+const labels={running:'실행 중',completed:'완료',failed:'실패',stopped:'중단'};
+const kinds={ask:'질문',decide:'판단',review:'코드 리뷰',code:'코드 작업',image:'이미지',transcribe:'받아쓰기'};
+function render(){
+  const running=jobs.filter(j=>j.status==='running');
+  $('#active').textContent='실행 중 '+running.length;
+  $('#all').setAttribute('aria-pressed',String(!onlyActive));
+  $('#active').setAttribute('aria-pressed',String(onlyActive));
+  const list=onlyActive?running:jobs;
+  $('#empty').hidden=!!list.length;
+  $('#empty').textContent=onlyActive?'실행 중인 작업이 없어.':'이 서버에서 시작한 작업이 여기에 표시돼.';
+  for(const [id,row] of rows)if(!list.some(j=>j.job_id===id)){row.remove();rows.delete(id)}
+  list.forEach((j,i)=>{
+    const id=j.job_id;
+    let el=rows.get(id);
+    if(!el){
+      el=document.createElement('details');
+      el.innerHTML='<summary><b></b><span><strong></strong><small></small></span><time></time></summary><p></p><button class="stop"></button>';
+      rows.set(id,el);el.querySelector('button').onclick=()=>stopJob(id);
+    }
+    const main=$('main');if(main.children[i]!==el)main.insertBefore(el,main.children[i]||null);
+    const item=s=>el.querySelector(s);
+    item('b').className=j.status;item('b').textContent=labels[j.status]||j.status;
+    item('strong').textContent=(kinds[j.kind]||j.kind)+' · '+j.account;
+    item('small').textContent=[j.model,j.tier==='priority'?'Fast':j.tier].filter(Boolean).join(' · ');
+    item('time').textContent=Math.floor(j.seconds/60)+':'+String(j.seconds%60).padStart(2,'0');
+    const info=[id];
+    for(const w of [j.quota?.primary,j.quota?.secondary])if(w)info.push(`${w.minutes/60}시간 한도  ${w.before_percent}% → ${w.after_percent}%`);
+    item('p').textContent=info.join('\n');
+    item('button').hidden=j.status!=='running';
+    item('button').textContent=armed===id&&Date.now()<until?'다시 눌러 중단 확인':'작업 중단';
+  });
+}
+async function call(name,args){
+  const result=await rpc('tools/call',{name,arguments:args});
+  if(result.isError)throw Error();
+  return result;
+}
+async function refresh(){
+  if(busy||!connected)return;
+  busy=true;
+  try{
+    const data=await call('chatgpt_monitor',{});
+    jobs=JSON.parse(data.content[0].text).jobs;render();
+    $('#stamp').textContent='갱신 '+new Date().toLocaleTimeString('ko-KR');
+    $('#warning').textContent='';
+  }catch{$('#warning').textContent='갱신 실패 · 마지막으로 받은 상태를 표시하고 있어.'}
+  finally{busy=false}
+}
+async function stopJob(id){
+  if(armed!==id||Date.now()>=until){armed=id;until=Date.now()+6000;render();return}
+  armed='';render();
+  try{await call('chatgpt_job_status',{job_id:id,stop:true,wait_seconds:0,monitor_only:true});await refresh()}
+  catch{$('#warning').textContent='중단 요청을 확인하지 못했어. 작업 상태를 다시 확인해 줘.'}
+}
+async function connect(){
+  if(connected)return refresh();
+  if(busy)return;
+  busy=true;
+  try{
+    await rpc('ui/initialize',{appInfo:{name:'ChatGPT Jobs',version:'1.0.0'},appCapabilities:{},protocolVersion:'2026-01-26'});
+    send({method:'ui/notifications/initialized',params:{}});connected=true;
+  }catch{$('#empty').textContent='연결할 수 없어. 안티그래비티에서 다시 열어 줘.'}
+  finally{busy=false}
+  await refresh();
+}
+$('#all').onclick=()=>{onlyActive=false;render()};$('#active').onclick=()=>{onlyActive=true;render()};
+$('#reload').onclick=connect;setInterval(()=>{if(!document.hidden)refresh()},3000);connect();
+</script></html>

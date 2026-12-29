@@ -20,11 +20,16 @@ limits of the ChatGPT plan, not money and never an API key.
 | A second opinion on code changes | `chatgpt_review_code` | yes |
 | Codex to look at or change a project | `chatgpt_code_task` | yes, a lot |
 | To talk with ChatGPT by voice | `chatgpt_start_live`, then `chatgpt_live_status` | yes, by the minute |
+| Open ChatGPT Jobs (작업 모니터) | `chatgpt_monitor` | no |
 | A job that took too long for one call | `chatgpt_job_status` | no |
 | How much of the limit is left | `chatgpt_usage` | no |
 | Which models there are | `chatgpt_models` | no |
 | To register a further ChatGPT account of their own | `chatgpt_add_account` | no |
 | To sign a registered account out here | `chatgpt_remove_account` | no |
+
+## ChatGPT Jobs
+
+Open **Plugins → ChatGPT Jobs** in the Antigravity App or ask to open `chatgpt_monitor` in the side panel. The Korean interface refreshes every three seconds. Expand a row for the job ID and quota; stopping requires a second click. Text-only clients can call the same tool for a snapshot. This lists running jobs and ten recent outcomes in this MCP process only, not previous sessions, other servers, live voice or native subagents. Monitoring does not fetch prompts or answers. Use `chatgpt_job_status` separately to fetch the result.
 
 ## Limit
 

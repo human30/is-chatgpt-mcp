@@ -35,7 +35,7 @@ class OfficialClientTest(unittest.TestCase):
             for mode, version in (("auto", "2026-07-28"), ("legacy", "2025-11-25")):
                 with self.subTest(mode):
                     spoken, count, answer = asyncio.run(asyncio.wait_for(use(mode), 30))
-                    self.assertEqual((spoken, count), (version, 13))
+                    self.assertEqual((spoken, count), (version, 14))
                     self.assertIn("does not exist", answer.content[0].text)
 
 

@@ -319,6 +319,10 @@ class Runs:
         with self._lock:
             return self._runs.get(run_id)
 
+    def snapshot(self) -> list[Run]:
+        with self._lock:
+            return list(self._runs.values())
+
     def recent(self) -> list[Run]:
         with self._lock:
             return list(reversed(self._runs.values()))[:10]
