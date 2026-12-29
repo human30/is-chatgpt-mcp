@@ -55,6 +55,12 @@
 
 안티그래비티 앱 왼쪽 **Plugins → ChatGPT Jobs**를 열거나 “ChatGPT 작업 모니터 열어줘”라고 말해 보세요. 이 MCP 서버에서 실행 중인 작업과 최근에 끝난 10건을 3초마다 갱신해요. 행을 누르면 작업 ID와 한도 정보를 볼 수 있고, 중단은 한 번 더 눌러 확인해요. 질문과 답변은 표시하지 않아요. 다른 서버나 재시작 전 작업, 라이브 음성, 안티그래비티 자체 서브 에이전트는 포함되지 않아요. 터미널에서는 같은 도구로 텍스트 목록을 요청하세요.
 
+맥·리눅스 터미널 상태줄을 쓰려면 `~/.gemini/antigravity-cli/settings.json`을 백업하세요. 기존 상태줄 명령이 없을 때만 `mkdir -m 700 ~/.gemini/antigravity-cli/chatgpt-jobs`를 실행하고 아래 항목을 추가하세요. 터미널과 MCP 서버를 다시 열면 상태줄 갱신 시 이 사용자의 로컬 서버 전체에서 실행 중인 일반 작업 수를 표시해요. 빈 파일의 잠금만 사용하고 작업이 없으면 아무것도 출력하지 않아요. 끄려면 추가한 항목과 빈 폴더를 지우세요.
+
+```json
+{"statusLine":{"type":"command","stack_with_default":true,"command":"python3 -I ~/.gemini/config/plugins/is-chatgpt-mcp/scripts/chatgpt_mcp/statusline.py"}}
+```
+
 ## 문서에 있는 기능과 실험 기능
 
 | 기능 | Codex의 어느 기능을 쓰나요 | 상태 |

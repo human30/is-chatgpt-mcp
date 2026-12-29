@@ -1,7 +1,9 @@
 """Native MCP App discovery and job management against the offline Codex fixture."""
 
 import os
+import subprocess
 import sys
+from pathlib import Path
 import threading
 import unittest
 from types import SimpleNamespace
@@ -44,6 +46,32 @@ class MonitorTest(CodexCase):
         self.assertIn("error", self.client.request("resources/read", {"uri": "file:///etc/passwd"}))
         self.assertEqual(self.client.said("chatgpt_monitor"), {"jobs": []})
         self.assertFalse(self.fake.seen)
+
+    @unittest.skipUnless(os.name == "posix", "uses POSIX advisory locks")
+    def test_status_line(self):
+        home = Path(self.folder) / "terminal"
+        folder = home / ".gemini/antigravity-cli/chatgpt-jobs"
+        folder.mkdir(parents=True, mode=0o700)
+        client = self.start(HOME=str(home))
+
+        def line():
+            return subprocess.check_output(
+                [sys.executable, "-I", os.path.join(ROOT, "scripts/chatgpt_mcp/statusline.py")],
+                env=dict(os.environ, HOME=str(home)), input="{}", text=True,
+            ).strip()
+
+        self.fake.hold.clear()
+        jobs = [client.said("chatgpt_ask", {"prompt": p, "wait_seconds": 0}, 40)
+                for p in ("one", "two")]
+        self.assertEqual(line(), "GPT 2개 실행 중")
+        self.assertTrue(all(f.stat().st_size == 0 for f in folder.iterdir()))
+        client.call("chatgpt_job_status", {"stop": True, "job_id": jobs[0]["job_id"]}, 40)
+        self.assertEqual(line(), "GPT 1개 실행 중")
+        self.fake.hold.set()
+        client.call("chatgpt_job_status", {"job_id": jobs[1]["job_id"]}, 40)
+        (folder / "job-.starting-stale").touch()
+        self.assertEqual(line(), "")
+        self.assertFalse(list(folder.iterdir()))
 
     def test_watch_and_stop(self):
         self.fake.hold.clear()

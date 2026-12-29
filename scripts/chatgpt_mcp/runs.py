@@ -14,6 +14,7 @@ from typing import Any, Callable, Optional
 
 from .codex import Codex, Connection, Measurement, RpcFailed
 from .mcp_stdio import Call, ToolError
+from .statusline import Activity
 
 MAX_RUNNING = 4
 KEEP_UNCLAIMED_S = 3600.0
@@ -70,6 +71,7 @@ class Run:
         self.finished_at = 0.0
         self.done = threading.Event()
         self._measurement = measurement
+        self._activity = Activity()
         self._finishing = threading.Lock()
         self.quota: dict[str, Any] = {"status": "pending"}
         self._keep = keep
@@ -188,6 +190,7 @@ class Run:
             self.quota = self._measurement.finish(self.talk.connection)
         finally:
             self.status, self.reason = status, reason
+            self._activity.close()
             self.talk.busy = False
             self.done.set()
 

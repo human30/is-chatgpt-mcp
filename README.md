@@ -55,6 +55,12 @@ Images don't work on the Free plan. The rates come from [OpenAI's pricing page](
 
 Open **Plugins → ChatGPT Jobs** in the Antigravity App or ask to open `chatgpt_monitor` in the side panel. The Korean interface refreshes every three seconds. Expand a row for the job ID and quota; stopping requires a second click. Text-only clients can call the same tool for a snapshot. This lists running jobs and ten recent outcomes in this MCP process only, not previous sessions, other servers, live voice or native subagents. Monitoring does not fetch prompts or answers. Use `chatgpt_job_status` separately to fetch the result.
 
+Optional macOS/Linux status line: back up `~/.gemini/antigravity-cli/settings.json`. If no custom status line exists, run `mkdir -m 700 ~/.gemini/antigravity-cli/chatgpt-jobs` and add the field below. Reload the CLI and MCP server. On CLI refresh it counts ordinary jobs across local instances for this user, using empty locked files. Idle prints nothing. Remove the field and empty directory to disable.
+
+```json
+{"statusLine":{"type":"command","stack_with_default":true,"command":"python3 -I ~/.gemini/config/plugins/is-chatgpt-mcp/scripts/chatgpt_mcp/statusline.py"}}
+```
+
 ## What is documented, and what is experimental
 
 | Part | What it uses in Codex | Status |
