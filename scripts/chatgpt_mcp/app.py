@@ -23,7 +23,6 @@ more than ~5 images, or access=edit file changes.
 - chatgpt_ask accepts local UTF-8 text/code file paths in files so you do not have to paste large \
 files into the prompt. chatgpt_code_task supports opt-in network=true and web=true when live CLI \
 or web lookups are needed.
-- chatgpt_workspace is exclusively for user-operated app controls. Do not invoke it as an agent.
 - A call that takes too long returns a job_id; fetch it with chatgpt_job_status and never start \
 the same thing twice.
 - Files go in and out as absolute paths on this computer. Pass save_to to put results in the \

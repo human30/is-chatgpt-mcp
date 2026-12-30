@@ -21,7 +21,6 @@ from typing import Any, Callable, Optional
 from . import __version__
 from .mcp_stdio import ToolError
 from .quota import compare
-from .statusline import save_limits
 
 INSTALL = "https://learn.chatgpt.com/docs/codex/cli"
 # A gateway set as Codex's default provider would bill somebody else, so it is never used.
@@ -40,6 +39,7 @@ _KEPT_ENV = frozenset({
     "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "__CF_USER_TEXT_ENCODING",
 })  # fmt: skip
 _QUIET = [
+    "item/agentMessage/delta",
     "item/reasoning/summaryPartAdded",
     "item/reasoning/summaryTextDelta",
     "item/reasoning/textDelta",
@@ -83,7 +83,6 @@ class Settings:
         self.accounts_dir = os.path.abspath(os.path.expanduser(accounts))
         self.codex_home = read("CODEX_HOME") or os.path.join(home, ".codex")
         self.binary = read("CHATGPT_MCP_CODEX")
-        self.workspace = read("CHATGPT_MCP_WORKSPACE") == "1"
         order = read("CHATGPT_MCP_ACCOUNT_ORDER")
         self.account_order = order.split(",") if order else []
         self.allow_credits = read("CHATGPT_MCP_ALLOW_CREDITS").lower() in ("on", "1", "true", "yes")
@@ -312,8 +311,6 @@ class Measurement:
         finally:
             self.cancel()
         before, self.before = self.before, {}
-        if after:
-            save_limits(self.codex.name, after)
         return compare(before, after, self.overlap)
 
 
@@ -437,7 +434,6 @@ class Codex:
         if fresh or not limits or time.monotonic() - read_at > _LIMITS_FOR_S:
             limits = self.ask("account/rateLimits/read")
             self._limits = (time.monotonic(), limits)
-            save_limits(self.name, limits)
         return limits
 
     def require_plan(self, included_only: bool = False) -> dict[str, Any]:
