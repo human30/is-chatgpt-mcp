@@ -40,7 +40,6 @@ _KEPT_ENV = frozenset({
     "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "__CF_USER_TEXT_ENCODING",
 })  # fmt: skip
 _QUIET = [
-    "item/agentMessage/delta",
     "item/reasoning/summaryPartAdded",
     "item/reasoning/summaryTextDelta",
     "item/reasoning/textDelta",
@@ -84,6 +83,7 @@ class Settings:
         self.accounts_dir = os.path.abspath(os.path.expanduser(accounts))
         self.codex_home = read("CODEX_HOME") or os.path.join(home, ".codex")
         self.binary = read("CHATGPT_MCP_CODEX")
+        self.workspace = read("CHATGPT_MCP_WORKSPACE") == "1"
         order = read("CHATGPT_MCP_ACCOUNT_ORDER")
         self.account_order = order.split(",") if order else []
         self.allow_credits = read("CHATGPT_MCP_ALLOW_CREDITS").lower() in ("on", "1", "true", "yes")

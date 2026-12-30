@@ -61,7 +61,7 @@ class PluginTest(unittest.TestCase):
         env = {"PLUGIN_ROOT": plugin, "PLUGIN_DATA": os.path.join(folder, "data")}
         client = Client(env, server=script)
         self.addCleanup(client.close)
-        self.assertEqual(len(client.request("tools/list")["result"]["tools"]), 14)
+        self.assertEqual(len(client.request("tools/list")["result"]["tools"]), 15)
         self.assertFalse([d for d, _, _ in os.walk(plugin) if "__pycache__" in d])
 
     def test_skill(self):
@@ -73,7 +73,7 @@ class PluginTest(unittest.TestCase):
 
     def test_documents_name_only_real_tools(self):
         real = set(re.findall(r'"(chatgpt_[a-z_]+)",\n', load("scripts/chatgpt_mcp/tools.py")))
-        self.assertEqual(len(real), 14)
+        self.assertEqual(len(real), 15)
         for name in ("README.md", "README.ko.md", "skills/chatgpt/SKILL.md"):
             named = set(re.findall(r"`(chatgpt_[a-z_]+)`", load(name)))
             self.assertEqual(named, real, name)

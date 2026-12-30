@@ -19,6 +19,7 @@ from .codex import Connection, PlanExhausted, plan_state, windows
 from .files import Outputs, data_url, extension, load_media, sniff, stamp
 from .live import LiveCall, open_in_browser
 from .statusline import monitor_limits
+from .workspace import Workspace
 from .mcp_stdio import Call, Tool, ToolError, text
 from .runs import Conversation, Run, fingerprint
 
@@ -146,10 +147,12 @@ class Toolbox:
         self._live: list[LiveCall] = []
         self._live_lock = threading.Lock()
         self._pool_lock = threading.Lock()
+        self.workspace = Workspace(self, BASE, ASK_RULES, WEB_RULES, _tier)
 
     def close(self) -> None:
         for call in self._live:
             call.end("The server was closed.")
+        self.workspace.close()
         self.accounts.close()
 
     # -- accounts ----------------------------------------------------------------------
@@ -651,7 +654,7 @@ class Toolbox:
             for owner in self.accounts.opened():
                 runs = owner.runs.snapshot()
                 target = next((item for item in runs if item.id == args["job_id"]), None)
-                if not target:
+                if not target or target.kind == "workspace":
                     continue
                 messages = []
                 remaining = 96000
@@ -665,7 +668,8 @@ class Toolbox:
                         remaining -= len(message["text"])
                 return {"job_id": target.id, "messages": messages[::-1]}
             raise ToolError("No such job in this server.")
-        runs = [(run, owner) for owner in self.accounts.opened() for run in owner.runs.snapshot()]
+        runs = [(run, owner) for owner in self.accounts.opened() for run in owner.runs.snapshot()
+                if run.kind != "workspace"]
         runs.sort(key=lambda pair: (pair[0].done.is_set(), -(pair[0].finished_at or pair[0].created)))
         jobs = []
         finished = 0
@@ -696,7 +700,8 @@ class Toolbox:
         if "steer" in args and (not job_id or args.get("stop")):
             raise ToolError("Steering requires a job ID and cannot be combined with stop.")
         if not job_id:
-            runs = [(run, account) for account in opened for run in account.runs.recent()]
+            runs = [(run, account) for account in opened for run in account.runs.snapshot()
+                    if run.kind != "workspace"]
             runs.sort(key=lambda pair: pair[0].created, reverse=True)
             jobs = [{**self._whose(account), **_public(run)} for run, account in runs[:10]]
             return {"recent_jobs": jobs} if jobs else "No jobs yet."
@@ -704,6 +709,10 @@ class Toolbox:
             run = account.runs.find(job_id)
             if run is None:
                 continue
+            if run.kind == "workspace" and (
+                not args.get("monitor_only") or "steer" in args or args.get("stop")
+            ):
+                raise ToolError("Open this personal thread in ChatGPT Workspace.")
             if "steer" in args:
                 run.steer(args["steer"])
                 return {"job_id": run.id, "status": run.status}
@@ -1208,8 +1217,27 @@ def build(box: Toolbox) -> list[Tool]:
             box.live_status,
         ),
         Tool(
+            "chatgpt_workspace",
+            "Personal Codex threads",
+            "App-only controls for the user’s local CLI history. Do not invoke as an agent. "
+            "Sending messages uses the plan. Requires local opt-in.",
+            {
+                "action": _choice("Operation", "list", "read", "send", "rename", "archive", "fork", "control"),
+                "job_id": _string("For control: exact active job ID, with account and thread_id."),
+                "steer": _string("Control: give the current turn an instruction instead of stopping it."),
+                "stop": _flag("Control: set true to interrupt the current turn instead of steering it."),
+                "thread_id": _string("Codex thread UUID"), "request_id": _string("Unique send UUID"),
+                "cursor": _string("Next page"), "search": _string("Search"),
+                "title": _string("New title"), "account": account, "model": model,
+                "reasoning_effort": effort, "service_tier": tier, "web": _flag("Enable web"),
+                "images": {"type": "array", "items": {"type": "string"}, "maxItems": 6},
+                "prompt": _string("Message"),
+            },
+            box.workspace.handle, required=("action",), app_only=True, destructive=True,
+        ),
+        Tool(
             "chatgpt_monitor",
-            "ChatGPT Jobs",
+            "ChatGPT Workspace",
             "Open the live job monitor or list active jobs and ten recent outcomes in this "
             "server. Only pass job_id when the user asks to read that conversation. "
             "USES NOTHING of the limit.",

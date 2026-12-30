@@ -1,3 +1,3 @@
 """MCP server for what a ChatGPT subscription can do through the official Codex client."""
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"

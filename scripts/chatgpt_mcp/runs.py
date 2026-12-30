@@ -175,7 +175,7 @@ class Run:
 
     @property
     def can_steer(self) -> bool:
-        return (self.kind in ("ask", "code") and bool(self.turn_id)
+        return (self.kind in ("ask", "code", "workspace") and bool(self.turn_id)
                 and not self._stopping and not self._finishing.locked())
 
     def steer(self, instruction: str) -> None:
@@ -238,6 +238,9 @@ class Run:
         try:
             self.quota = self._measurement.finish(self.talk.connection)
         finally:
+            # A persistent thread must be released before another CLI process can resume it.
+            if self.kind == "workspace":
+                self.talk.connection.close()
             self.status, self.reason = status, reason
             self._activity.close()
             self.talk.busy = False

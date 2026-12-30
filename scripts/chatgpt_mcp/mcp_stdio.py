@@ -57,10 +57,12 @@ class Tool:
         idempotent: bool = False,
         destructive: bool = False,
         view: Optional[tuple[str, str]] = None,
+        app_only: bool = False,
     ):
         self.name, self.title, self.description = name, title, description
         self.handler = handler
         self.view = view
+        self.app_only = app_only
         self.schema: dict[str, Any] = {
             "type": "object",
             "properties": properties,
@@ -84,6 +86,8 @@ class Tool:
             "inputSchema": self.schema,
             "annotations": self.annotations,
         }
+        if self.app_only:
+            result["_meta"] = {"ui": {"visibility": ["app"]}}
         if self.view:
             result["_meta"] = {
                 "ui": {"resourceUri": self.view[0]},
