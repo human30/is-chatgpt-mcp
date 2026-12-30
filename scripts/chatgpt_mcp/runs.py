@@ -14,6 +14,7 @@ from typing import Any, Callable, Optional
 
 from .codex import Codex, Connection, Measurement, RpcFailed
 from .mcp_stdio import Call, ToolError
+from .statusline import Activity
 
 MAX_RUNNING = 4
 KEEP_UNCLAIMED_S = 3600.0
@@ -39,6 +40,7 @@ class Conversation:
         self.connection, self.thread_id, self.model = connection, thread_id, model
         self.busy = False
         self.included_only = False
+        self.can_continue = False
 
 
 class Run:
@@ -51,8 +53,10 @@ class Run:
         keep: Callable[["Run"], None],
         about: dict[str, Any],
         measurement: Measurement,
+        *,
+        track_activity: bool = True,
     ):
-        self.id = f"{kind}-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
+        self.id = f"{kind}-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(8)}"
         self.kind, self.key, self.talk, self.about = kind, key, talk, about
         self.created = time.time()
         self.model = talk.model
@@ -70,6 +74,14 @@ class Run:
         self.finished_at = 0.0
         self.done = threading.Event()
         self._measurement = measurement
+        self._activity = Activity(about.get("origin")) if track_activity else None
+        self._messages: list[dict[str, str]] = []
+        self._partial_chunks: list[str] = []
+        self._partial_len = 0
+        self._message_lock = threading.Lock()
+        self._steer_lock = threading.Lock()
+        if about.get("message"):
+            self._message("user", about.pop("message"))
         self._finishing = threading.Lock()
         self.quota: dict[str, Any] = {"status": "pending"}
         self._keep = keep
@@ -86,6 +98,15 @@ class Run:
             self._finish("failed", "Codex stopped in the middle of it.")
         elif method == "turn/started":
             self.turn_id = str((params.get("turn") or {}).get("id") or self.turn_id)
+            if self._stopping and self.turn_id:
+                threading.Thread(target=self.stop, daemon=True).start()
+        elif method == "item/agentMessage/delta":
+            delta = str(params.get("delta") or "")
+            if delta:
+                with self._message_lock:
+                    if self._partial_len <= 24000:
+                        self._partial_chunks.append(delta)
+                        self._partial_len += len(delta)
         elif method == "item/completed":
             item = params.get("item")
             if isinstance(item, dict):
@@ -106,8 +127,10 @@ class Run:
         kind = item.get("type")
         if kind == "agentMessage" and item.get("text"):
             self._said.append((str(item.get("phase") or ""), str(item["text"])))
+            self._message("assistant", str(item["text"]))
         elif kind == "exitedReviewMode" and item.get("review"):
             self._said.append(("final_answer", str(item["review"])))
+            self._message("assistant", str(item["review"]))
         elif kind == "webSearch":
             action = item.get("action")
             url = action.get("url") if isinstance(action, dict) else None
@@ -143,15 +166,65 @@ class Run:
             # Everything is here. Ending now saves the model's closing words and extra pictures.
             threading.Thread(target=self.stop, daemon=True).start()
 
+    def _message(self, role: str, value: str) -> None:
+        # Public utterances only: no tool arguments, reasoning, system text or media bytes.
+        with self._message_lock:
+            if role == "assistant":
+                self._partial_chunks.clear()
+                self._partial_len = 0
+            self._messages.append({"role": role, "text": value[:24000] + ("…" if len(value) > 24000 else "")})
+            if len(self._messages) > 60:
+                self._messages.pop(0)
+
+    def messages(self) -> list[dict[str, str]]:
+        with self._message_lock:
+            items = self._messages.copy()
+            if self._partial_chunks:
+                partial = "".join(self._partial_chunks)
+                items.append({
+                    "role": "assistant",
+                    "text": partial[:24000] + ("…" if len(partial) > 24000 else ""),
+                })
+            return items
+
+    @property
+    def can_stop(self) -> bool:
+        return not self._stopping and not self.done.is_set() and not self._finishing.locked()
+
+    @property
+    def can_steer(self) -> bool:
+        return (self.kind in ("ask", "code", "workspace") and bool(self.turn_id)
+                and not self._stopping and not self._finishing.locked())
+
+    def steer(self, instruction: str) -> None:
+        if not instruction.strip() or len(instruction) > 4000:
+            raise ToolError("Give a non-empty instruction up to 4000 characters.")
+        with self._steer_lock:
+            if not self.can_steer:
+                raise ToolError("This job is not accepting instructions. No new turn was started.")
+            try:
+                self.talk.connection.request("turn/steer", {
+                    "threadId": self.talk.thread_id,
+                    "expectedTurnId": self.turn_id,
+                    "input": [{"type": "text", "text": instruction}],
+                }, timeout=10)
+            except (RpcFailed, ToolError):
+                raise ToolError("Codex did not confirm the instruction. Check before retrying.") from None
+            self._message("steer", instruction)
+
     def stop(self) -> None:
         """Ask Codex to end the turn. What it already made is kept."""
         self._stopping = True
-        try:
-            self.talk.connection.request(
-                "turn/interrupt", {"threadId": self.talk.thread_id, "turnId": self.turn_id}, 15
-            )
-        except (RpcFailed, ToolError):
-            pass  # It ended by itself in the meantime.
+        if self.turn_id:
+            try:
+                self.talk.connection.request(
+                    "turn/interrupt", {"threadId": self.talk.thread_id, "turnId": self.turn_id}, 15
+                )
+            except (RpcFailed, ToolError):
+                pass  # It ended by itself in the meantime.
+        elif self.kind == "workspace":
+            # Dedicated writer has no turn_id yet (startup or timed-out turn/start): close it.
+            self._finish("stopped", "It was stopped on request.")
 
     def _completed(self, turn: dict[str, Any]) -> None:
         for item in turn.get("items") or []:
@@ -187,7 +260,15 @@ class Run:
         try:
             self.quota = self._measurement.finish(self.talk.connection)
         finally:
+            # A persistent thread must be released before another CLI process can resume it.
+            if self.kind == "workspace":
+                try:
+                    self.talk.connection.close()
+                except Exception:
+                    pass
             self.status, self.reason = status, reason
+            if self._activity is not None:
+                self._activity.close()
             self.talk.busy = False
             self.done.set()
 
@@ -206,7 +287,10 @@ class Runs:
     def __init__(self, codex: Codex):
         self.codex = codex
         self._runs: OrderedDict[str, Run] = OrderedDict()
+        self._workspace_runs: OrderedDict[str, Run] = OrderedDict()
         self._talks: OrderedDict[str, Conversation] = OrderedDict()
+        self._starting = 0
+        self._workspace_starting = 0
         self._lock = threading.RLock()
 
     # -- conversations --
@@ -229,7 +313,7 @@ class Runs:
     def talk(self, talk_id: str) -> Conversation:
         with self._lock:
             talk = self._talks.get(talk_id)
-        if talk is None or talk.connection.closed.is_set():
+        if talk is None or not talk.can_continue or talk.connection.closed.is_set():
             raise ToolError(
                 f"The conversation {talk_id} is gone: they last only while this server runs. "
                 "Start a new one and put what matters into the prompt."
@@ -267,31 +351,68 @@ class Runs:
         **about: Any,
     ) -> Run:
         """Start one turn, or hand back the same request that is running or was never fetched."""
+        is_workspace = kind == "workspace"
         with self._lock:
-            existing = self.unclaimed(key)
-            if existing:
-                return existing
-            running = [run for run in self._runs.values() if run.status == "running"]
-            if len(running) >= MAX_RUNNING:
+            if not is_workspace:
+                existing = self.unclaimed(key)
+                if existing:
+                    return existing
+            bucket = self._workspace_runs if is_workspace else self._runs
+            starting = self._workspace_starting if is_workspace else self._starting
+            running = sum(1 for run in bucket.values() if run.status == "running")
+            if running + starting >= MAX_RUNNING:
+                if is_workspace:
+                    raise ToolError(
+                        f"{MAX_RUNNING} personal workspace turns are already running. "
+                        "Wait for one to finish."
+                    )
                 raise ToolError(
                     f"{MAX_RUNNING} ChatGPT jobs are already going. Wait for one to finish; "
                     "chatgpt_job_status lists them."
                 )
             if continued and continued.busy:
                 raise ToolError("That conversation is still answering. Wait for it to finish.")
+            if is_workspace:
+                self._workspace_starting += 1
+            else:
+                self._starting += 1
+            if continued:
+                continued.busy = True
+        measurement: Optional[Measurement] = None
+        talk: Optional[Conversation] = None
+        try:
+            # Never hold self._lock across subprocess spawns or network RPCs.
             measurement = Measurement(self.codex, included_only)
-            try:
-                talk = continued or open_talk()
-            except Exception:
+            talk = continued or open_talk()
+        except Exception:
+            if measurement is not None:
                 measurement.cancel()
-                raise
-            run = Run(kind, key, talk, images, keep, about, measurement)
+            with self._lock:
+                if is_workspace:
+                    self._workspace_starting -= 1
+                else:
+                    self._starting -= 1
+                if continued:
+                    continued.busy = False
+            raise
+        with self._lock:
+            if is_workspace:
+                self._workspace_starting -= 1
+            else:
+                self._starting -= 1
+            run = Run(
+                kind, key, talk, images, keep, about, measurement,
+                track_activity=not is_workspace,
+            )
+            talk.can_continue = kind == "ask"
             talk.included_only = included_only
             talk.busy = True
-            self._runs[run.id] = run
-            while len(self._runs) > _KEEP_RUNS:
-                oldest = next(r.id for r in self._runs.values() if r.done.is_set())
-                self._runs.pop(oldest)
+            bucket[run.id] = run
+            while len(bucket) > _KEEP_RUNS:
+                oldest = next((r.id for r in bucket.values() if r.done.is_set()), None)
+                if oldest is None:
+                    break
+                bucket.pop(oldest)
         talk.connection.watch(talk.thread_id, run.watch)
         try:
             answer = talk.connection.request(method, {"threadId": talk.thread_id, **params}, 60)
@@ -303,6 +424,8 @@ class Runs:
                 run._finish("failed", str(exc))
         else:
             run.turn_id = run.turn_id or str((answer.get("turn") or {}).get("id") or "")
+            if run._stopping and run.turn_id:
+                threading.Thread(target=run.stop, daemon=True).start()
         return run
 
     def unclaimed(self, key: str) -> Optional[Run]:
@@ -317,7 +440,20 @@ class Runs:
 
     def find(self, run_id: str) -> Optional[Run]:
         with self._lock:
-            return self._runs.get(run_id)
+            return self._runs.get(run_id) or self._workspace_runs.get(run_id)
+
+    def snapshot(self) -> list[Run]:
+        with self._lock:
+            return list(self._runs.values())
+
+    def workspace_snapshot(self) -> list[Run]:
+        with self._lock:
+            legacy = [r for r in self._runs.values() if r.kind == "workspace"]
+            return legacy + list(self._workspace_runs.values())
+
+    def all_snapshot(self) -> list[Run]:
+        with self._lock:
+            return list(self._runs.values()) + list(self._workspace_runs.values())
 
     def recent(self) -> list[Run]:
         with self._lock:

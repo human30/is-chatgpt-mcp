@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 import traceback
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Union
 
 LEGACY_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MODERN_VERSIONS = ("2026-07-28",)
@@ -56,9 +56,16 @@ class Tool:
         read_only: bool = False,
         idempotent: bool = False,
         destructive: bool = False,
+        view: Optional[tuple[str, Union[str, Callable[[], str]]]] = None,
+        app_only: bool = False,
+        hide_floating_composer: bool = False,
     ):
         self.name, self.title, self.description = name, title, description
         self.handler = handler
+        self.read_only = read_only
+        self.view = view
+        self.app_only = app_only
+        self.hide_floating_composer = hide_floating_composer
         self.schema: dict[str, Any] = {
             "type": "object",
             "properties": properties,
@@ -75,13 +82,28 @@ class Tool:
         }
 
     def describe(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "name": self.name,
             "title": self.title,
             "description": self.description,
             "inputSchema": self.schema,
             "annotations": self.annotations,
         }
+        meta: dict[str, Any] = {}
+        if self.app_only:
+            meta["ui"] = {"visibility": ["app"]}
+        if self.view:
+            meta.setdefault("ui", {})["resourceUri"] = self.view[0]
+            entrypoints: list[dict[str, Any]] = []
+            for kind in ("aux_pane", "global"):
+                entry: dict[str, Any] = {"type": kind, "title": self.title}
+                if kind == "aux_pane" and self.hide_floating_composer:
+                    entry["hideFloatingComposer"] = True
+                entrypoints.append(entry)
+            meta["com.google.antigravity/ui"] = {"entrypoints": entrypoints}
+        if meta:
+            result["_meta"] = meta
+        return result
 
 
 class Call:
@@ -234,12 +256,14 @@ class Server:
         self.info = {"name": name, "title": title, "version": version}
         self.instructions = instructions
         self.tools = {tool.name: tool for tool in tools}
+        self.views = {t.view[0]: t for t in tools if t.view}
         self._redact, self._drain = redact, drain
         self._out: Any = None
         self._out_lock = threading.Lock()
         self._calls: dict[Any, Call] = {}
         self._calls_lock = threading.Lock()
         self._slots = threading.BoundedSemaphore(_MAX_PARALLEL_CALLS)
+        self._control_slots = threading.BoundedSemaphore(_MAX_PARALLEL_CALLS * 2)
 
     # -- wire --
 
@@ -342,6 +366,25 @@ class Server:
         return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
     def _answer(self, method: str, params: dict[str, Any], modern: bool) -> dict[str, Any]:
+        capabilities: dict[str, Any] = {"tools": {}}
+        if self.views:
+            capabilities["resources"] = {}
+            mime = "text/html;profile=mcp-app"
+            resource_meta = {"ui": {"prefersBorder": False}}
+            if method == "resources/list":
+                return {"resources": [{"uri": uri, "name": tool.title, "mimeType": mime,
+                                       "_meta": resource_meta}
+                                      for uri, tool in self.views.items()]}
+            if method == "resources/templates/list":
+                return {"resourceTemplates": []}
+            if method == "resources/read":
+                uri = params.get("uri")
+                tool = self.views.get(uri) if isinstance(uri, str) else None
+                if not tool or not tool.view:
+                    raise RpcError(-32002, "Unknown resource")
+                body = tool.view[1]() if callable(tool.view[1]) else tool.view[1]
+                return {"contents": [{"uri": uri, "mimeType": mime, "text": body,
+                                      "_meta": resource_meta}]}
         if method == "tools/list":
             listing: dict[str, Any] = {"tools": [tool.describe() for tool in self.tools.values()]}
             if modern:
@@ -350,7 +393,7 @@ class Server:
         if method == "server/discover":
             return {
                 "supportedVersions": list(MODERN_VERSIONS),
-                "capabilities": {"tools": {}},
+                "capabilities": capabilities,
                 "instructions": self.instructions,
                 "ttlMs": 3600000,
                 "cacheScope": "public",
@@ -359,7 +402,7 @@ class Server:
             asked = params.get("protocolVersion")
             return {
                 "protocolVersion": asked if asked in LEGACY_VERSIONS else LEGACY_VERSIONS[0],
-                "capabilities": {"tools": {}},
+                "capabilities": capabilities,
                 "serverInfo": self.info,
                 "instructions": self.instructions,
             }
@@ -382,6 +425,8 @@ class Server:
         with self._calls_lock:
             self._calls[_key(request_id)] = call
 
+        slots = self._control_slots if _uses_control_lane(tool, arguments) else self._slots
+
         def work() -> None:
             finished = threading.Event()
             if token is not None:
@@ -389,7 +434,7 @@ class Server:
                     target=self._heartbeat, args=(token, call, finished), daemon=True
                 ).start()
             try:
-                with self._slots:
+                with slots:
                     result = self._run_tool(tool, arguments, call)
             finally:
                 finished.set()
@@ -432,6 +477,20 @@ class Server:
                     },
                 }
             )
+
+
+def _uses_control_lane(tool: Tool, arguments: Any) -> bool:
+    """Keep fast UI, monitoring and interrupt/steer calls from queuing behind long waits."""
+    if tool.read_only or tool.app_only:
+        return True
+    if isinstance(arguments, dict) and (
+        arguments.get("monitor_only")
+        or arguments.get("stop")
+        or "steer" in arguments
+        or (tool.name == "chatgpt_job_status" and not arguments.get("job_id"))
+    ):
+        return True
+    return False
 
 
 def _key(request_id: Any) -> Any:

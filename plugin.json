@@ -3,7 +3,7 @@
   "name": "is-chatgpt-mcp",
   "displayName": "is-chatgpt-mcp",
   "description": "Ask, search the web, make images, transcribe, talk live and review code through your own signed-in Codex CLI. Independent project, not affiliated with OpenAI.",
-  "version": "0.4.0",
+  "version": "0.7.0",
   "suggestedPrompts": [
     "How much of my ChatGPT plan's limit is left?",
     "Ask ChatGPT to draw a rainy alley in Seoul",

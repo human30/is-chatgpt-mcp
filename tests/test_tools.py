@@ -28,7 +28,7 @@ class ProtocolTest(CodexCase):
         listing = self.client.request("tools/list")["result"]["tools"]
         uses = {t["name"] for t in listing if "USES THE PLAN'S LIMIT" in t["description"]}
         nothing = {t["name"] for t in listing if "USES NOTHING" in t["description"]}
-        free = {"live_status", "job_status", "usage", "models", "add_account", "remove_account"}
+        free = {"monitor", "live_status", "job_status", "usage", "models", "add_account", "remove_account"}
         self.assertEqual(nothing, {f"chatgpt_{name}" for name in free})
         self.assertEqual(len(uses), 7)
         self.assertFalse(uses & nothing)
@@ -88,6 +88,20 @@ class TextTest(CodexCase):
         self.assertEqual(kinds, ["input_text", "input_image", "input_audio"])
         self.assertIn(base64.b64encode(wav()).decode(), json.dumps(sent))
         self.assertNotIn("secret name", json.dumps(sent))
+
+    def test_text_files_attach_cleanly_and_block_unsafe_or_binary(self):
+        note = self.file("notes/spec.py", b"VALUE = 42\n")
+        self.answer("chatgpt_ask", {"prompt": "Explain", "files": [note]})
+        (sent,) = self.fake.asked()
+        dumped = json.dumps(sent)
+        self.assertIn("VALUE = 42", dumped)
+        self.assertIn("spec.py", dumped)
+        self.assertNotIn(self.folder, dumped)
+        secret = self.file(".ssh/id_rsa", b"not-for-api\n")
+        self.assertIn("credential", self.client.refused("chatgpt_ask", {"prompt": "x", "files": [secret]}))
+        binary = self.file("bin.dat", b"\x00\x01\x02\x03")
+        self.assertIn("binary", self.client.refused("chatgpt_ask", {"prompt": "x", "files": [binary]}))
+        self.assertEqual(len(self.fake.asked()), 1)
 
     def test_web_search_and_nothing_else(self):
         target = os.path.join(self.folder, "written.txt")
@@ -429,6 +443,16 @@ class CodeTest(CodexCase):
         asked = {"folder": self.folder, "task": "x", "access": "edit"}
         self.assertIn("Git", self.client.refused("chatgpt_code_task", asked, 40))
         self.assertEqual(self.fake.asked(), [])
+
+    def test_code_task_opt_in_web_and_network(self):
+        self.fake.answers = [[says("Offline.")], [says("Online.")]]
+        self.answer("chatgpt_code_task", {"folder": self.project, "task": "check"})
+        self.assertNotIn("web__run", self.reach(self.fake.asked()[0]))
+        self.answer(
+            "chatgpt_code_task",
+            {"folder": self.project, "task": "research", "network": True, "web": True},
+        )
+        self.assertIn("web__run", self.reach(self.fake.asked()[1]))
 
 
 def _end_codex(server):
