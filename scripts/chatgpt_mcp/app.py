@@ -22,6 +22,9 @@ own signed-in Codex client and uses their ChatGPT plan, never an API key.
 ready to use directly for second opinions, reviews, or parallel research when helpful. Tools \
 marked USES THE PLAN'S LIMIT take from it; check chatgpt_usage and ask before a large batch, \
 more than ~5 images, or access=edit file changes.
+- Prefer the default model (gpt-6.3-astra; omit model) instead of switching to smaller/older \
+models, and tune reasoning_effort to the task (low for quick questions, medium for normal work, \
+high/xhigh for deep reasoning or code reviews).
 - chatgpt_ask accepts local UTF-8 text/code file paths in files so you do not have to paste large \
 files into the prompt. chatgpt_code_task supports opt-in network=true and web=true when live CLI \
 or web lookups are needed.

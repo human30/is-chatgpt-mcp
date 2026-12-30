@@ -30,8 +30,10 @@ limits of the ChatGPT plan, not money and never an API key.
 
 - Read-only queries, reviews, and inspections (`chatgpt_ask`, `chatgpt_review_code`, `chatgpt_code_task` with `access: read`) are pre-authorized when this plugin is enabled — use them directly whenever a second opinion, parallel review, or ChatGPT/Codex capability helps, without pausing to ask permission first.
 - Before more than about five pictures, a large batch, or when remaining quota may be low, call `chatgpt_usage`, tell the user what is left and wait for their yes.
-- For small questions, pass a small model such as `gpt-6-luna` and a low `reasoning_effort`. The
-  default is the plan's strongest model.
+- Stick to the default model (`gpt-6.3-astra` — omit `model`) rather than switching to smaller or
+  older models; it gives the best quality per plan quota. Tune `reasoning_effort` to the task
+  instead: `low` for quick/simple questions, `medium` for everyday work, `high`/`xhigh` for deep
+  reasoning or code reviews (reserve `max`/`ultra`/`persistent` for genuinely hard problems).
 - When a call times out, the job goes on. Repeat the *same* call or use `chatgpt_job_status` to
   get its result; neither uses the limit twice.
 
