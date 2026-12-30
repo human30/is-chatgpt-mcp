@@ -526,9 +526,21 @@ def plan_state(limits: dict[str, Any]) -> str:
     return "available"
 
 
+def _span(seconds: float) -> str:
+    minutes = max(1, int(round(seconds / 60)))
+    days, rem = divmod(minutes, 1440)
+    hours, mins = divmod(rem, 60)
+    if days:
+        return f"{days}d {hours}h" if hours else f"{days}d"
+    if hours:
+        return f"{hours}h {mins}m" if mins else f"{hours}h"
+    return f"{mins}m"
+
+
 def windows(bucket: dict[str, Any]) -> list[dict[str, Any]]:
-    """The limit's windows in plain numbers."""
+    """The limit's windows in plain numbers, with reset countdown and burn-rate pace."""
     found = []
+    now = time.time()
     for name in ("primary", "secondary"):
         raw = bucket.get(name)
         if not isinstance(raw, dict) or not isinstance(raw.get("usedPercent"), (int, float)):
@@ -546,8 +558,46 @@ def windows(bucket: dict[str, Any]) -> list[dict[str, Any]]:
         resets = raw.get("resetsAt")
         if isinstance(resets, (int, float)) and resets > 0:
             window["resets"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(resets))
+            remaining = resets - now
+            if remaining > 0:
+                window["resets_in"] = _span(remaining)
+                if isinstance(minutes, (int, float)) and minutes > 0 and 0 < used < 100:
+                    duration = minutes * 60.0
+                    elapsed = max(0.0, min(duration, duration - remaining))
+                    expected = (elapsed / duration) * 100.0
+                    if expected >= 3.0 and elapsed > 0:
+                        delta = used - expected
+                        eta = (100.0 - used) / (used / elapsed)
+                        if eta < remaining:
+                            window["runs_out_in"] = _span(eta)
+                            window["pace"] = (
+                                "high_risk" if (delta >= 25 or eta < remaining * 0.5) else "fast"
+                            )
+                        else:
+                            window["pace"] = "on_track"
         found.append(window)
     return found
+
+
+def spend_limit(bucket: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Codex 0.180.0 enterprise/team spend-control limit, when present."""
+    raw = bucket.get("individualLimit")
+    if not isinstance(raw, dict):
+        return None
+    limit = raw.get("limit")
+    info: dict[str, Any] = {
+        "used": str(raw.get("used") or "0"),
+        "limit": str(limit) if limit is not None else "",
+        "unit": str(raw.get("unit") or "credit"),
+    }
+    if limit != "unlimited" and isinstance(raw.get("remainingPercent"), (int, float)):
+        info["left_percent"] = round(float(raw["remainingPercent"]), 1)
+    resets = raw.get("resetsAt")
+    if isinstance(resets, (int, float)) and resets > 0:
+        info["resets"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(resets))
+        if resets > time.time():
+            info["resets_in"] = _span(resets - time.time())
+    return info
 
 
 def credits_left(bucket: dict[str, Any]) -> bool:

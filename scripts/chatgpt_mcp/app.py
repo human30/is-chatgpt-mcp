@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import sys
 
 from . import __version__
 from .accounts import Accounts
-from .codex import Settings
-from .mcp_stdio import Server
+from .codex import Settings, find_codex
+from .mcp_stdio import Call, Server, ToolError
 from .tools import Toolbox, build
 
 NAME = "is-chatgpt-mcp"
@@ -39,7 +41,32 @@ def _redact(value: str) -> str:
     return re.sub(r"(?i)(bearer\s+|\bsk-|\beyJ)[\w.\-]{8,}", r"\1[hidden]", value)
 
 
+def doctor() -> int:
+    """Zero-dependency CLI health check (`python3 scripts/server.py --doctor`)."""
+    settings = Settings(os.environ)
+    report: dict = {"version": __version__, "output_dir": settings.output_dir}
+    try:
+        report["codex_binary"] = find_codex(settings)
+    except ToolError as exc:
+        report["codex_error"] = str(exc)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 1
+    box = Toolbox(Accounts(settings))
+    try:
+        report["usage"] = box.usage({}, Call())
+    except ToolError as exc:
+        report["usage_error"] = str(exc)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 1
+    finally:
+        box.close()
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main() -> None:
+    if "--doctor" in sys.argv[1:]:
+        raise SystemExit(doctor())
     settings = Settings(os.environ)
     box = Toolbox(Accounts(settings))
     server = Server(NAME, NAME, __version__, INSTRUCTIONS, build(box), redact=_redact)

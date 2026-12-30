@@ -38,11 +38,11 @@
 | 녹음 파일 받아쓰기 (한 파일에 20분, 50 MB까지) | `chatgpt_transcribe` | 써요 |
 | 글을 보고 예/아니오, 고르기, 점수 매기기 | `chatgpt_decide` | 조금 써요 |
 | 이미지 만들기, 고치기, 합치기 | `chatgpt_generate_image` | 글보다 3~5배 빨리 써요 |
-| 코드 변경 리뷰 | `chatgpt_review_code` | 써요 |
-| Codex에게 코드 일 맡기기 | `chatgpt_code_task` | 많이 써요 |
+| 코드 변경 리뷰 (일반 / 공격적 `adversarial` + `focus`) | `chatgpt_review_code` | 써요 |
+| Codex에게 코드 일 맡기기 (`worktree`, `network`, `web` 선택) | `chatgpt_code_task` | 많이 써요 |
 | 라이브 음성 대화 | `chatgpt_start_live`, `chatgpt_live_status` | 1분에 Codex 사용량 $0.05어치쯤 써요 |
-| 오래 걸리는 일 확인하기 | `chatgpt_job_status` | 안 써요 |
-| 남은 한도와 추가 크레딧 보기 | `chatgpt_usage` | 안 써요 |
+| 진행 단계 확인 · 중간 지시(`steer`) · 중단 · 결과 받기 | `chatgpt_job_status` | 안 써요 (`steer`는 진행 턴 한도 사용) |
+| 남은 한도 · 초기화 카운트다운 · 소진 속도 · 추가 크레딧 보기 | `chatgpt_usage` | 안 써요 |
 | 쓸 수 있는 모델 보기 | `chatgpt_models` | 안 써요 |
 | 내 다른 계정 등록하기, 지우기 | `chatgpt_add_account`, `chatgpt_remove_account` | 안 써요 |
 
@@ -152,6 +152,7 @@ CODEX_HOME=~/.chatgpt-mcp/accounts/work codex login
 `scripts/chatgpt_mcp`에 있고 Python 표준 라이브러리만 써요. `codex.py`(Codex 연결), `accounts.py`(계정), `runs.py`(작업 하나하나), `quota.py`(사용량 표시), `live.py`와 `live.html`(라이브 창), `tools.py`(도구)예요. `mcp_stdio.py`(MCP 프로토콜)와 `files.py`(파일 보호)는 Codex를 몰라서 다른 MCP 서버로 그대로 복사할 수 있어요.
 
 ```bash
+python3 scripts/server.py --doctor
 python3 -m unittest discover -s tests
 ```
 

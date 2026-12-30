@@ -38,11 +38,11 @@ To update, run the install command again. Without the `agy` command, clone the r
 | Transcribe a recording (up to 20 minutes and 50 MB a file) | `chatgpt_transcribe` | uses it |
 | Yes/no, a choice or a score for a text | `chatgpt_decide` | uses a little |
 | Make, edit or combine images | `chatgpt_generate_image` | 3 to 5 times faster than text |
-| Review code changes | `chatgpt_review_code` | uses it |
-| Hand Codex a coding task | `chatgpt_code_task` | uses a lot |
+| Review code changes (standard or adversarial + custom focus) | `chatgpt_review_code` | uses it |
+| Hand Codex a coding task (optional `worktree`, `network`, `web`) | `chatgpt_code_task` | uses a lot |
 | Talk by voice | `chatgpt_start_live`, `chatgpt_live_status` | about $0.05 of Codex usage a minute |
-| Fetch a job that takes long | `chatgpt_job_status` | free |
-| See the limits and extra credits | `chatgpt_usage` | free |
+| Check phase, steer, stop, or fetch a running job | `chatgpt_job_status` | free (steer uses active turn) |
+| See the limits, reset countdown, burn pace, and extra credits | `chatgpt_usage` | free |
 | See the models | `chatgpt_models` | free |
 | Register or remove another account of yours | `chatgpt_add_account`, `chatgpt_remove_account` | free |
 
@@ -152,6 +152,7 @@ CODEX_HOME=~/.chatgpt-mcp/accounts/work codex login
 The code is in `scripts/chatgpt_mcp`, standard library only: `codex.py` (connection to Codex), `accounts.py`, `runs.py` (single jobs), `quota.py` (usage readings), `live.py` and `live.html` (voice page) and `tools.py`. `mcp_stdio.py` (the MCP protocol) and `files.py` (file safety) know nothing about Codex and can be copied into other servers.
 
 ```bash
+python3 scripts/server.py --doctor
 python3 -m unittest discover -s tests
 ```
 

@@ -6,14 +6,16 @@ import base64
 import json
 import os
 import re
+import secrets
 import struct
+import subprocess
 import threading
 import time
 from contextlib import nullcontext
 from typing import Any, Callable, Optional
 
 from .accounts import DEFAULT, Account, Accounts, describe
-from .codex import Connection, PlanExhausted, plan_state, windows
+from .codex import Connection, PlanExhausted, plan_state, spend_limit, windows
 from .files import Outputs, data_url, extension, load_media, load_text_file, sniff, stamp
 from .live import LiveCall, open_in_browser
 from .mcp_stdio import Call, Tool, ToolError, text
@@ -60,6 +62,10 @@ CODE_RULES = """\
 Nobody can answer questions while you work, so decide small things yourself and say what you \
 assumed. Never commit, push or change Git settings. End with a short report of what you found or \
 changed and what you checked."""
+ADVERSARIAL_RULES = """\
+Perform a skeptical, adversarial code review. Challenge design choices, hidden assumptions, \
+edge cases, concurrency/rollback failure modes, security boundaries, and whether a simpler or \
+safer approach exists. Cite exact files and line numbers."""
 
 Handler = Callable[[Account, dict[str, Any], Call], Any]
 
@@ -444,11 +450,27 @@ class Toolbox:
         for name in (base, commit):
             if name and not re.fullmatch(r"[A-Za-z0-9][\w./\-]{0,199}", name):
                 raise ToolError(f"{name!r} is not a plain branch name or commit ID.")
+        focus = (args.get("focus") or "").strip()
+        adversarial = args.get("mode") == "adversarial"
         target: dict[str, Any] = {"type": "uncommittedChanges"}
         if base:
             target = {"type": "baseBranch", "branch": base}
         elif commit:
             target = {"type": "commit", "sha": commit}
+        if adversarial or focus:
+            scope = (
+                f"changes on the current branch compared to `{base}`"
+                if base
+                else f"commit `{commit}`"
+                if commit
+                else "all uncommitted changes (staged, unstaged, and untracked)"
+            )
+            parts = [f"Review {scope} in this repository."]
+            if adversarial:
+                parts.append(ADVERSARIAL_RULES)
+            if focus:
+                parts.append(f"Specific focus:\n{focus}")
+            target = {"type": "custom", "instructions": "\n\n".join(parts)}
         model = self._model(account, args.get("model"))
         return self._go(
             account,
@@ -465,13 +487,17 @@ class Toolbox:
     def code_task(self, account: Account, args: dict[str, Any], call: Call) -> Any:
         task = _required_text(args, "task")
         edit = args.get("access") == "edit"
+        use_worktree = bool(args.get("worktree"))
+        if use_worktree and not edit:
+            raise ToolError("worktree requires access=edit.")
         net = bool(args.get("network"))
         web = bool(args.get("web"))
         folder = _project(_required_text(args, "folder"), in_git=edit)
         model = self._model(account, args.get("model"))
+        work_dir = _create_worktree(folder, self.settings.data_dir) if use_worktree else folder
         policy: dict[str, Any] = {"type": "readOnly", "networkAccess": net}
         if edit:
-            policy = {"type": "workspaceWrite", "writableRoots": [folder], "networkAccess": net}
+            policy = {"type": "workspaceWrite", "writableRoots": [work_dir], "networkAccess": net}
         turn = {
             "input": [{"type": "text", "text": task}],
             "sandboxPolicy": policy,
@@ -482,11 +508,13 @@ class Toolbox:
             "code",
             args,
             [],
-            lambda: self._in_folder(account, folder, model["model"], web=web),
+            lambda: self._in_folder(account, work_dir, model["model"], web=web),
             turn,
             call,
             model=model,
             edits=edit,
+            work_dir=work_dir,
+            worktree=work_dir if use_worktree else "",
         )
 
     def _in_folder(
@@ -604,7 +632,12 @@ class Toolbox:
             except ToolError as exc:
                 rows.append({"account": name, "problem": str(exc)})
         if not self.settings.account_order:
-            return {"accounts": rows, "used_when_none_is_named": DEFAULT}
+            best = _recommend_account(rows)
+            return {
+                "accounts": rows,
+                "used_when_none_is_named": DEFAULT,
+                **({"recommended_account": best} if best else {}),
+            }
         order = [a.name for a in self.accounts.pool(self.settings.account_order)]
         states = {r["account"]: r.get("included_quota") for r in rows}
         first = next((n for n in order if states.get(n) != "exhausted"), None)
@@ -632,6 +665,11 @@ class Toolbox:
             facts["other_limits"] = others
         if main.get("rateLimitReachedType"):
             facts["limit_reached"] = main["rateLimitReachedType"]
+        if main.get("spendControlReached"):
+            facts["spend_control_reached"] = True
+        cap = spend_limit(main)
+        if cap:
+            facts["spend_limit"] = cap
         own = main.get("credits") or {}
         facts["extra_credits"] = {
             "balance": "unlimited" if own.get("unlimited") else own.get("balance") or "0",
@@ -666,6 +704,8 @@ class Toolbox:
     def job_status(self, args: dict[str, Any], call: Call) -> Any:
         job_id = (args.get("job_id") or "").strip()
         opened = self.accounts.opened()
+        if "steer" in args and (not job_id or args.get("stop")):
+            raise ToolError("Steering requires a job ID and cannot be combined with stop.")
         if not job_id:
             runs = [(run, account) for account in opened for run in account.runs.recent()]
             runs.sort(key=lambda pair: pair[0].created, reverse=True)
@@ -675,6 +715,9 @@ class Toolbox:
             run = account.runs.find(job_id)
             if run is None:
                 continue
+            if "steer" in args:
+                run.steer(args["steer"])
+                return {**self._whose(account), **_public(run)}
             if args.get("stop") and not run.done.is_set():
                 run.stop()
             account.runs.wait(run, args.get("wait_seconds", 45), call)
@@ -784,6 +827,11 @@ class Toolbox:
             answer = _checked(answer, run.about["questions"])
         if run.about.get("edits"):
             facts["changed_files"] = run.changed
+            if run.about.get("worktree"):
+                facts["worktree"] = run.about["worktree"]
+            audit = _git_audit(run.about.get("work_dir") or "")
+            if audit:
+                facts["diff_stat"] = audit
             facts["note"] = "Look at the Git diff before you rely on it; commands can change more."
         if len(answer) > INLINE_CHARS:
             facts["note"] = f"{len(answer)} characters; only the start is shown here."
@@ -810,6 +858,10 @@ def _public(run: Run) -> dict[str, Any]:
         facts["saved_to"] = run.files
     if run.reason:
         facts["reason"] = run.reason
+    if run.status == "running":
+        facts["phase"] = run.phase
+        facts["steps"] = run.steps
+        facts["can_steer"] = run.can_steer
     facts["seconds"] = int((run.finished_at or time.time()) - run.created)
     return facts
 
@@ -923,6 +975,58 @@ def _checked(answer: str, questions: list[dict[str, Any]]) -> str:
     except (ValueError, KeyError, TypeError):
         raise ToolError(f"ChatGPT's answer did not fit the questions: {answer[:500]}") from None
     return json.dumps({"decisions": rows}, ensure_ascii=False, indent=1)
+
+
+def _create_worktree(folder: str, data_dir: str) -> str:
+    """Create a detached Git worktree so parallel edits never touch the live working tree."""
+    root = os.path.join(os.path.realpath(data_dir), "worktrees")
+    os.makedirs(root, exist_ok=True)
+    target = os.path.join(root, f"wt-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}")
+    try:
+        done = subprocess.run(
+            ["git", "-C", folder, "worktree", "add", "--detach", target, "HEAD"],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ToolError(f"Could not create a Git worktree: {exc}") from None
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout or "git worktree add failed").strip()[:300]
+        raise ToolError(f"Could not create a Git worktree in {folder}: {detail}")
+    return os.path.realpath(target)
+
+
+def _git_audit(folder: str) -> str:
+    """Compact git status + diff stat after an edit task, catching shell-driven changes too."""
+    if not folder or not os.path.isdir(folder):
+        return ""
+    parts = []
+    for args in (["status", "--short"], ["diff", "--stat"]):
+        try:
+            done = subprocess.run(
+                ["git", "-C", folder, *args], capture_output=True, text=True, timeout=5
+            )
+            if done.returncode == 0 and done.stdout.strip():
+                parts.append(done.stdout.strip())
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    return "\n\n".join(parts)[:2000]
+
+
+def _recommend_account(rows: list[dict[str, Any]]) -> Optional[str]:
+    """Deterministic CodexBar-style ranking across accounts (informational only)."""
+    usable = []
+    for row in rows:
+        if row.get("included_quota") != "available":
+            continue
+        lims = row.get("limits") or []
+        on_track = all("runs_out_in" not in w for w in lims)
+        min_left = min((w.get("left_percent", 0.0) for w in lims), default=0.0)
+        primary_left = lims[0].get("left_percent", 0.0) if lims else 0.0
+        usable.append((on_track, min_left, primary_left, row["account"]))
+    if not usable:
+        return None
+    usable.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return usable[0][3]
 
 
 def _project(folder: str, in_git: bool) -> str:
@@ -1092,12 +1196,19 @@ def build(box: Toolbox) -> list[Tool]:
             "chatgpt_review_code",
             "Review code changes",
             "Let Codex review the changes in a Git repository: the uncommitted ones, a branch "
-            "against its base, or one commit. Read-only; it changes nothing. USES THE PLAN'S "
-            "LIMIT, not money.",
+            "against its base, or one commit. Supports standard or adversarial challenge mode and "
+            "custom focus. Read-only; it changes nothing. USES THE PLAN'S LIMIT, not money.",
             {
                 "folder": _string("Absolute path of the repository."),
                 "base_branch": _string("Review the current branch against this one, such as main."),
                 "commit": _string("Review this commit."),
+                "mode": _choice(
+                    "standard for a normal code review; adversarial to challenge assumptions, "
+                    "design tradeoffs, and failure modes. Default standard.",
+                    "standard",
+                    "adversarial",
+                ),
+                "focus": _string("Optional risk areas, tradeoffs, or questions to focus the review on."),
                 "model": model,
                 "account": account,
                 "account_order": order,
@@ -1112,10 +1223,10 @@ def build(box: Toolbox) -> list[Tool]:
             "chatgpt_code_task",
             "Give Codex a coding task",
             "Let Codex work in a project folder: explain, search, plan, research or, with "
-            "access=edit, change files. USES THE PLAN'S LIMIT, not money. Never commits. "
-            "Network and web search are off by default; set network=true or web=true when "
-            "live lookups or CLI network commands are needed. Use access=edit only when the "
-            "user wants Codex to change files.",
+            "access=edit, change files (optionally in an isolated Git worktree). USES THE PLAN'S "
+            "LIMIT, not money. Never commits. Network and web search are off by default; set "
+            "network=true or web=true when live lookups or CLI network commands are needed. Use "
+            "access=edit only when the user wants Codex to change files.",
             {
                 "folder": _string("Absolute path of the project folder."),
                 "task": _string("What to do, with everything it needs to know."),
@@ -1124,6 +1235,10 @@ def build(box: Toolbox) -> list[Tool]:
                     "repository. Default read.",
                     "read",
                     "edit",
+                ),
+                "worktree": _flag(
+                    "With access=edit: run in a detached Git worktree so parallel edits don't "
+                    "touch the live working tree. Default false."
                 ),
                 "network": _flag(
                     "Allow sandboxed commands (such as gh, curl, git fetch) to access the "
@@ -1173,12 +1288,14 @@ def build(box: Toolbox) -> list[Tool]:
         ),
         Tool(
             "chatgpt_job_status",
-            "Check or fetch a job",
-            "See how a job is coming along and get its text or file paths when it is done. USES "
-            "NOTHING of the limit. Without job_id it lists the latest jobs.",
+            "Check, steer, stop or fetch a job",
+            "See a job's live phase and progress, send a mid-turn steering instruction, stop it, "
+            "or get its result when done. USES NOTHING of the limit to check or stop; steering "
+            "continues using the active turn's plan. Without job_id it lists the latest jobs.",
             {
                 "job_id": _string("From another tool here."),
                 "wait_seconds": _whole("How long to wait here for the end. Default 45.", 0, 540),
+                "steer": _string("Send a mid-turn instruction to a running ask or code job."),
                 "stop": _flag("Stop it. What it already used stays used."),
                 "preview": preview,
             },

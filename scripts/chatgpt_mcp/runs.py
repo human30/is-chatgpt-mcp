@@ -20,6 +20,16 @@ KEEP_UNCLAIMED_S = 3600.0
 KEEP_CONVERSATIONS = 20
 _KEEP_RUNS = 50
 _LIMIT_WORDS = ("usageLimitExceeded", "rateLimitReached")
+_PHASES = {
+    "reasoning": "thinking",
+    "webSearch": "searching_web",
+    "commandExecution": "running_command",
+    "fileChange": "editing_files",
+    "imageGeneration": "generating_image",
+    "agentMessage": "responding",
+    "enteredReviewMode": "reviewing",
+    "exitedReviewMode": "responding",
+}
 
 
 def fingerprint(*parts: Any) -> str:
@@ -68,8 +78,11 @@ class Run:
         self.tokens: dict[str, int] = {}
         self.delivered = False
         self.finished_at = 0.0
+        self.phase = "starting"
+        self.steps = 0
         self.done = threading.Event()
         self._measurement = measurement
+        self._steer_lock = threading.Lock()
         self._finishing = threading.Lock()
         self.quota: dict[str, Any] = {"status": "pending"}
         self._keep = keep
@@ -86,6 +99,16 @@ class Run:
             self._finish("failed", "Codex stopped in the middle of it.")
         elif method == "turn/started":
             self.turn_id = str((params.get("turn") or {}).get("id") or self.turn_id)
+            self.phase = "thinking"
+            if self._stopping and self.turn_id:
+                threading.Thread(target=self.stop, daemon=True).start()
+        elif method == "item/started":
+            item = params.get("item")
+            if isinstance(item, dict):
+                phase = _PHASES.get(str(item.get("type") or ""))
+                if phase:
+                    self.phase = phase
+                    self.steps += 1
         elif method == "item/completed":
             item = params.get("item")
             if isinstance(item, dict):
@@ -143,9 +166,39 @@ class Run:
             # Everything is here. Ending now saves the model's closing words and extra pictures.
             threading.Thread(target=self.stop, daemon=True).start()
 
+    @property
+    def can_steer(self) -> bool:
+        return (
+            self.kind in ("ask", "code")
+            and bool(self.turn_id)
+            and not self._stopping
+            and not self._finishing.locked()
+        )
+
+    def steer(self, instruction: str) -> None:
+        if not instruction.strip() or len(instruction) > 4000:
+            raise ToolError("Give a non-empty instruction up to 4000 characters.")
+        with self._steer_lock:
+            if not self.can_steer:
+                raise ToolError("This job is not accepting instructions. No new turn was started.")
+            try:
+                self.talk.connection.request(
+                    "turn/steer",
+                    {
+                        "threadId": self.talk.thread_id,
+                        "expectedTurnId": self.turn_id,
+                        "input": [{"type": "text", "text": instruction}],
+                    },
+                    timeout=10,
+                )
+            except (RpcFailed, ToolError):
+                raise ToolError("Codex did not confirm the instruction. Check before retrying.") from None
+
     def stop(self) -> None:
         """Ask Codex to end the turn. What it already made is kept."""
         self._stopping = True
+        if not self.turn_id:
+            return
         try:
             self.talk.connection.request(
                 "turn/interrupt", {"threadId": self.talk.thread_id, "turnId": self.turn_id}, 15
@@ -207,6 +260,7 @@ class Runs:
         self.codex = codex
         self._runs: OrderedDict[str, Run] = OrderedDict()
         self._talks: OrderedDict[str, Conversation] = OrderedDict()
+        self._starting = 0
         self._lock = threading.RLock()
 
     # -- conversations --
@@ -271,20 +325,31 @@ class Runs:
             existing = self.unclaimed(key)
             if existing:
                 return existing
-            running = [run for run in self._runs.values() if run.status == "running"]
-            if len(running) >= MAX_RUNNING:
+            running = sum(1 for run in self._runs.values() if run.status == "running")
+            if running + self._starting >= MAX_RUNNING:
                 raise ToolError(
                     f"{MAX_RUNNING} ChatGPT jobs are already going. Wait for one to finish; "
                     "chatgpt_job_status lists them."
                 )
             if continued and continued.busy:
                 raise ToolError("That conversation is still answering. Wait for it to finish.")
+            self._starting += 1
+            if continued:
+                continued.busy = True
+        measurement: Optional[Measurement] = None
+        try:
             measurement = Measurement(self.codex, included_only)
-            try:
-                talk = continued or open_talk()
-            except Exception:
+            talk = continued or open_talk()
+        except Exception:
+            if measurement is not None:
                 measurement.cancel()
-                raise
+            with self._lock:
+                self._starting -= 1
+                if continued:
+                    continued.busy = False
+            raise
+        with self._lock:
+            self._starting -= 1
             run = Run(kind, key, talk, images, keep, about, measurement)
             talk.included_only = included_only
             talk.busy = True
@@ -305,6 +370,8 @@ class Runs:
                 run._finish("failed", str(exc))
         else:
             run.turn_id = run.turn_id or str((answer.get("turn") or {}).get("id") or "")
+            if run._stopping and run.turn_id:
+                threading.Thread(target=run.stop, daemon=True).start()
         return run
 
     def unclaimed(self, key: str) -> Optional[Run]:
@@ -333,8 +400,9 @@ class Runs:
     def wait(run: Run, seconds: float, call: Call) -> None:
         """Wait up to ``seconds``. When the client gives up, the turn goes on by itself."""
         deadline = time.monotonic() + seconds
-        call.stage = f"ChatGPT is working on {run.kind}"
         while not run.done.is_set():
+            step = f", step {run.steps}" if run.steps else ""
+            call.stage = f"ChatGPT {run.kind}: {run.phase}{step}"
             left = deadline - time.monotonic()
             if left <= 0:
                 return

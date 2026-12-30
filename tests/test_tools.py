@@ -266,6 +266,18 @@ class JobTest(CodexCase):
         said, facts = self.answer("chatgpt_job_status", {"job_id": jobs[0]["job_id"], "stop": True})
         self.assertEqual(facts["status"], "stopped")
 
+    def test_steer_and_live_phase(self):
+        self.fake.hold.clear()
+        job = self.client.said("chatgpt_ask", {"prompt": "hello", "wait_seconds": 0}, 40)
+        self.assertIn("phase", job)
+        self.assertIn("steps", job)
+        self.assertTrue(job["can_steer"])
+        self.client.refused("chatgpt_job_status", {"job_id": job["job_id"], "steer": "x", "stop": True})
+        steered = self.client.said("chatgpt_job_status", {"job_id": job["job_id"], "steer": "Be concise"})
+        self.assertEqual(steered["job_id"], job["job_id"])
+        self.fake.hold.set()
+        self.answer("chatgpt_job_status", {"job_id": job["job_id"]})
+
     def test_codex_is_started_again_after_a_crash(self):
         self.answer("chatgpt_ask", {"prompt": "a"})
         self.fake.hold.clear()
@@ -311,6 +323,8 @@ class PlanTest(CodexCase):
         self.assertEqual(facts["plan"], "pro")
         self.assertEqual([w["window"] for w in facts["limits"]], ["5 hours", "7 days"])
         self.assertEqual(facts["limits"][0]["left_percent"], 88)
+        self.assertIn("resets_in", facts["limits"][0])
+        self.assertIn("pace", facts["limits"][0])
         self.assertEqual(facts["extra_credits"], {"balance": "12.50", "used_by_these_tools": False})
         models = self.client.said("chatgpt_models")["models"]
         self.assertTrue(any("audio" in m["takes"] for m in models))
@@ -413,6 +427,14 @@ class CodeTest(CodexCase):
         self.assertIn("Wrong number", said)
         self.answer("chatgpt_review_code", {"folder": self.project, "base_branch": "main"})
         self.assertIn("main", json.dumps(self.fake.asked()[1]["input"][-1]))
+        self.fake.answers = [[says(json.dumps(verdict))]]
+        self.answer(
+            "chatgpt_review_code",
+            {"folder": self.project, "mode": "adversarial", "focus": "Check race conditions"},
+        )
+        adv_body = json.dumps(self.fake.asked()[2]["input"][-1])
+        self.assertIn("adversarial", adv_body)
+        self.assertIn("Check race conditions", adv_body)
         for bad in ({"base_branch": "a", "commit": "b"}, {"commit": "--output=/tmp/x"}):
             self.client.refused("chatgpt_review_code", {"folder": self.project, **bad}, 40)
 
@@ -432,9 +454,26 @@ class CodeTest(CodexCase):
         )
         self.assertEqual((said, self.read(new)), ("Done.", b"new\n"))
         self.assertIn("Git diff", facts["note"])
+        self.assertIn("new.txt", facts["diff_stat"])
         self.assertFalse(os.path.exists(outside))
         with open(os.path.join(self.home, "config.toml"), encoding="utf-8") as handle:
             self.assertEqual(handle.read(), settings)  # The folder was not marked as trusted.
+
+    @unittest.skipIf(os.name == "nt", "Codex's Windows sandbox needs its own setup")
+    def test_code_task_worktree_isolates_edits(self):
+        self.client.refused(
+            "chatgpt_code_task", {"folder": self.project, "task": "x", "worktree": True}
+        )
+        self.fake.answers = [[runs("echo iso > iso.txt")], [says("Isolated.")]]
+        said, facts = self.answer(
+            "chatgpt_code_task",
+            {"folder": self.project, "task": "edit isolated", "access": "edit", "worktree": True},
+        )
+        self.assertEqual(said, "Isolated.")
+        self.assertTrue(os.path.isdir(facts["worktree"]))
+        self.assertEqual(self.read(os.path.join(facts["worktree"], "iso.txt")), b"iso\n")
+        self.assertIn("iso.txt", facts["diff_stat"])
+        self.assertFalse(os.path.exists(os.path.join(self.project, "iso.txt")))
 
     def test_only_projects(self):
         home = os.path.expanduser("~")

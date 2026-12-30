@@ -59,6 +59,7 @@ class Tool:
     ):
         self.name, self.title, self.description = name, title, description
         self.handler = handler
+        self.read_only = read_only
         self.schema: dict[str, Any] = {
             "type": "object",
             "properties": properties,
@@ -240,6 +241,7 @@ class Server:
         self._calls: dict[Any, Call] = {}
         self._calls_lock = threading.Lock()
         self._slots = threading.BoundedSemaphore(_MAX_PARALLEL_CALLS)
+        self._control_slots = threading.BoundedSemaphore(_MAX_PARALLEL_CALLS * 2)
 
     # -- wire --
 
@@ -382,6 +384,8 @@ class Server:
         with self._calls_lock:
             self._calls[_key(request_id)] = call
 
+        slots = self._control_slots if _uses_control_lane(tool, arguments) else self._slots
+
         def work() -> None:
             finished = threading.Event()
             if token is not None:
@@ -389,7 +393,7 @@ class Server:
                     target=self._heartbeat, args=(token, call, finished), daemon=True
                 ).start()
             try:
-                with self._slots:
+                with slots:
                     result = self._run_tool(tool, arguments, call)
             finally:
                 finished.set()
@@ -432,6 +436,19 @@ class Server:
                     },
                 }
             )
+
+
+def _uses_control_lane(tool: Tool, arguments: Any) -> bool:
+    """Keep fast read-only and interrupt/steer calls from queuing behind long waits."""
+    if tool.read_only:
+        return True
+    if isinstance(arguments, dict) and (
+        arguments.get("stop")
+        or "steer" in arguments
+        or (tool.name == "chatgpt_job_status" and not arguments.get("job_id"))
+    ):
+        return True
+    return False
 
 
 def _key(request_id: Any) -> Any:

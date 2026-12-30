@@ -17,10 +17,10 @@ limits of the ChatGPT plan, not money and never an API key.
 | What is said in a recording, as text | `chatgpt_transcribe` | yes |
 | Yes/no, a choice or a score for a text | `chatgpt_decide` | yes, little |
 | A new picture, or a changed one | `chatgpt_generate_image` | yes, a lot |
-| A second opinion on code changes | `chatgpt_review_code` | yes |
-| Codex to look at or change a project | `chatgpt_code_task` | yes, a lot |
+| A second opinion on code changes (standard or adversarial) | `chatgpt_review_code` | yes |
+| Codex to look at or change a project (optional isolated worktree) | `chatgpt_code_task` | yes, a lot |
 | To talk with ChatGPT by voice | `chatgpt_start_live`, then `chatgpt_live_status` | yes, by the minute |
-| A job that took too long for one call | `chatgpt_job_status` | no |
+| A running job: live phase, steer mid-turn, stop, or fetch result | `chatgpt_job_status` | no (steer uses active turn) |
 | How much of the limit is left | `chatgpt_usage` | no |
 | Which models there are | `chatgpt_models` | no |
 | To register a further ChatGPT account of their own | `chatgpt_add_account` | no |
@@ -88,11 +88,16 @@ model's own guess: never call it a measured probability.
 
 - `chatgpt_review_code` and `chatgpt_code_task` (`access: read`) are read-only and safe to call
   directly whenever a Codex second opinion, review, or codebase analysis helps.
+- For design challenges or targeted risk audits on `chatgpt_review_code`, pass
+  `mode: adversarial` and/or `focus`.
 - Pass `network: true` (for sandboxed CLI lookups such as `gh`, `curl`, docs) or `web: true` (for
   Codex web search) on `chatgpt_code_task` when live network or web information is needed. Both
   default to `false`.
-- Use `access: edit` only when the user wants Codex to change files. Never let it work on files
-  that you are changing at the same time, and show the Git diff afterwards.
+- Use `access: edit` only when the user wants Codex to change files. Pass `worktree: true` to
+  isolate parallel edits in a detached Git worktree without touching the live working tree, and
+  review `diff_stat` / Git diff afterwards.
+- While an `ask` or `code` job is running, `chatgpt_job_status` reports its sanitized `phase` and
+  `steps`, and accepts `steer` to redirect the active turn without starting over.
 
 ## Live voice
 
