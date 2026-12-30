@@ -134,6 +134,45 @@ class WorkspaceUnitTest(unittest.TestCase):
         newer.talk.connection.request.assert_not_called()
         self.assertEqual(request.call_count, 2)
 
+    def test_stop_before_turn_id_and_read_null_text_and_budget(self):
+        # Stop must work even before turn_id arrives (e.g. startup or turn/start timeout).
+        early = self.add_run("workspace")
+        early.turn_id = ""
+        early.about.update(workspace_thread={"id": self.tid}, first_turn=True)
+        self.owner.runs._runs.pop(self.job.id, None)
+        base = dict(action="control", account="default", thread_id=self.tid, job_id=early.id)
+        with self.assertRaises(ToolError):
+            self.tool.handler({**base, "steer": "too early"}, Call())
+        stopped = self.tool.handler({**base, "stop": True}, Call())
+        self.assertEqual(stopped["job_id"], early.id)
+        self.assertTrue(early.done.wait(5))
+        self.assertEqual(early.status, "stopped")
+        early.talk.connection.close.assert_called()
+        # Null text parts and oversized pages must not crash or exceed read budget.
+        self.owner.runs._runs.clear()
+        self.owner.codex.ask.side_effect = [
+            {"data": [{"id": self.tid}]},
+            {"thread": {"id": self.tid}},
+            {"data": [
+                {"id": f"t{i}", "items": [
+                    {"type": "userMessage", "content": [{"type": "text", "text": None}, {"type": "text", "text": "x" * 20000}]},
+                    {"type": "agentMessage", "text": "y" * 20000},
+                ]}
+                for i in range(5)
+            ]},
+        ]
+        page = self.tool.handler({"action": "read", "thread_id": self.tid}, Call())
+        self.assertTrue(page.get("truncated"))
+        self.assertLessEqual(sum(len(m["text"]) for m in page["messages"]), 96000)
+
+    def test_delta_buffering_head_truncation(self):
+        self.job.watch("item/agentMessage/delta", {"delta": "A" * 15000})
+        self.job.watch("item/agentMessage/delta", {"delta": "B" * 15000})
+        text = self.job.messages()[-1]["text"]
+        self.assertEqual(len(text), 24001)
+        self.assertTrue(text.startswith("A" * 15000 + "B" * 9000))
+        self.assertTrue(text.endswith("…"))
+
 
 @unittest.skipUnless(shutil.which("node"), "needs Node for the monitor script")
 class WorkspaceMonitorTest(unittest.TestCase):
@@ -195,6 +234,36 @@ class WorkspaceMonitorTest(unittest.TestCase):
             const shown = view.history.concat(view.recent);
             assert.deepEqual(shown.map(m=>m.text), Array.from({length:34},(_,i)=>['again',String(i+1)]).flat());
             assert.equal(view.cursor,null);
+        """)
+
+    def test_theme_applies_host_style_variables_and_inline_resize(self):
+        self.check_script("function theme(", """
+            const props = {}, sent = [], appEl = {style:{}};
+            const document = {
+              documentElement: {style: {colorScheme:'', setProperty(k,v){ props[k]=v; }}},
+              getElementById: () => appEl,
+            };
+            const send = m => sent.push(m);
+            theme({
+              theme: 'dark',
+              styles: {variables: {'--color-background-primary': '#111', '--font-sans': 'Inter', 'bad': 'no'}},
+              containerDimensions: {maxHeight: 520},
+            });
+            assert.equal(document.documentElement.style.colorScheme, 'dark');
+            assert.equal(props['--color-background-primary'], '#111');
+            assert.equal(props['--font-sans'], 'Inter');
+            assert.equal('bad' in props, false);
+            assert.equal(appEl.style.height, '520px');
+            assert.deepEqual(sent, [{method:'ui/notifications/size-changed', params:{height:520}}]);
+        """)
+
+    def test_job_controls_uses_detail_can_steer_without_workspace_id(self):
+        self.check_script("function jobControls(", """
+            let running = () => true;
+            let view = {type:'thread', detail:{job_id:'ws-1', can_steer:false, can_stop:true}};
+            assert.deepEqual(jobControls(), {job_id:'ws-1', can_steer:false, can_stop:true});
+            view.detail.can_steer = true;
+            assert.deepEqual(jobControls(), {job_id:'ws-1', can_steer:true, can_stop:true});
         """)
 
 
@@ -320,5 +389,45 @@ class WorkspaceTest(CodexCase):
         self.assertEqual(follow["thread_id"], thread)
         self.finish(follow)
         self.assertIn("CLI answer", json.dumps(self.fake.asked()[2]))
-        self.assertFalse(self.reach(self.fake.asked()[2]) & {"exec_command", "view_image", "web__run"})
+        self.assertFalse(self.reach(self.fake.asked()[2]) & {"exec_command", "web__run", "view_image"})
         self.assertEqual(self.workspace("read", thread_id=thread)["messages"][-1]["text"], "After CLI")
+
+    def test_workspace_web_followup_and_credits_and_request_id_mismatch(self):
+        self.fake.answers = [[says("Turn 1")], [says("Turn 2")]]
+        req = str(uuid4())
+        first = self.workspace("send", prompt="Search first", web=True, request_id=req)
+        self.finish(first)
+        self.assertIn("web__run", self.reach(self.fake.asked()[0]))
+        self.gui.refused("chatgpt_workspace", {"action": "send", "prompt": "Different", "request_id": req})
+        second = self.workspace(
+            "send", thread_id=first["thread_id"], prompt="Search again", web=True, request_id=str(uuid4())
+        )
+        self.finish(second)
+        self.assertIn("web__run", self.reach(self.fake.asked()[1]))
+        # Workspace respects CHATGPT_MCP_ALLOW_CREDITS=on when included quota is exhausted.
+        self.fake.used = 100
+        credits_gui = self.start(CHATGPT_MCP_WORKSPACE="1", CHATGPT_MCP_ALLOW_CREDITS="on")
+        allowed = credits_gui.said(
+            "chatgpt_workspace",
+            {"action": "send", "prompt": "On credits", "request_id": str(uuid4())},
+            45,
+        )
+        self.assertTrue(allowed["job_id"])
+        done = credits_gui.said(
+            "chatgpt_job_status",
+            {"job_id": allowed["job_id"], "monitor_only": True, "wait_seconds": 30},
+            45,
+        )
+        self.assertEqual(done["status"], "completed")
+
+    @unittest.skipUnless(os.name == "posix", "uses POSIX advisory locks")
+    def test_workspace_does_not_pollute_statusline_activity(self):
+        home = Path(self.folder) / "ws-home"
+        folder = home / ".gemini/antigravity-cli/chatgpt-jobs"
+        folder.mkdir(parents=True, mode=0o700)
+        gui = self.start(CHATGPT_MCP_WORKSPACE="1", HOME=str(home))
+        self.fake.hold.clear()
+        job = gui.said("chatgpt_workspace", {"action": "send", "prompt": "Quiet", "request_id": str(uuid4())}, 45)
+        self.assertEqual(list(folder.glob("job-*")), [])
+        self.fake.hold.set()
+        gui.said("chatgpt_job_status", {"job_id": job["job_id"], "monitor_only": True, "wait_seconds": 30}, 45)

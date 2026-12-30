@@ -16,7 +16,7 @@ from uuid import UUID
 
 from .accounts import DEFAULT, Account, Accounts, describe
 from .codex import Connection, PlanExhausted, plan_state, windows
-from .files import Outputs, data_url, extension, load_media, sniff, stamp
+from .files import Outputs, data_url, extension, load_media, load_text_file, sniff, stamp
 from .live import LiveCall, open_in_browser
 from .statusline import monitor_limits
 from .workspace import Workspace
@@ -30,6 +30,8 @@ PREVIEW_BYTES = 1 * MIB
 MAX_IMAGE = 20 * MIB
 MAX_AUDIO = 50 * MIB
 MAX_AUDIO_S = 20 * 60
+MAX_CONTEXT_FILE = 128 * 1024
+MAX_CONTEXT_TOTAL = 256 * 1024
 WAIT_S = 540  # Below the 600 s that mcp_config.json gives one call.
 QUICK_MODEL = "gpt-6-luna"
 PICTURES = ("image/png", "image/jpeg", "image/gif", "image/webp")
@@ -221,7 +223,9 @@ class Toolbox:
         live = self._live[-1] if self._live else None
         if live and live.account == account.name and live.status != "ended":
             raise ToolError(f"{account.name} is in a voice chat. End that first.")
-        return self.accounts.remove(account.name)
+        result = self.accounts.remove(account.name)
+        self.workspace._forget_account(account.name)
+        return result
 
     # -- models and conversations ------------------------------------------------------
 
@@ -293,6 +297,19 @@ class Toolbox:
     def ask(self, account: Account, args: dict[str, Any], call: Call) -> Any:
         prompt = _required_text(args, "prompt")
         media, raws = self._media(args)
+        attached, total_bytes = [], 0
+        for path in args.get("files") or []:
+            name, content, raw = load_text_file(path, MAX_CONTEXT_FILE)
+            total_bytes += len(raw)
+            if total_bytes > MAX_CONTEXT_TOTAL:
+                raise ToolError(
+                    f"Attached files exceed the total limit of {MAX_CONTEXT_TOTAL // 1024} KB."
+                )
+            attached.append((name, content))
+            raws.append(raw)
+        if attached:
+            blocks = "\n\n".join(f"--- File: {name} ---\n{content}" for name, content in attached)
+            prompt = f"{prompt}\n\n{blocks}"
         needs = tuple(kind for kind in ("image", "audio") if any(m["type"] == kind for m in media))
         talk: Optional[Conversation] = None
         if args.get("conversation"):
@@ -456,11 +473,13 @@ class Toolbox:
     def code_task(self, account: Account, args: dict[str, Any], call: Call) -> Any:
         task = _required_text(args, "task")
         edit = args.get("access") == "edit"
+        net = bool(args.get("network"))
+        web = bool(args.get("web"))
         folder = _project(_required_text(args, "folder"), in_git=edit)
         model = self._model(account, args.get("model"))
-        policy: dict[str, Any] = {"type": "readOnly", "networkAccess": False}
+        policy: dict[str, Any] = {"type": "readOnly", "networkAccess": net}
         if edit:
-            policy = {"type": "workspaceWrite", "writableRoots": [folder], "networkAccess": False}
+            policy = {"type": "workspaceWrite", "writableRoots": [folder], "networkAccess": net}
         turn = {
             "input": [{"type": "text", "text": task}],
             "sandboxPolicy": policy,
@@ -471,7 +490,7 @@ class Toolbox:
             "code",
             args,
             [],
-            lambda: self._in_folder(account, folder, model["model"]),
+            lambda: self._in_folder(account, folder, model["model"], web=web),
             turn,
             call,
             model=model,
@@ -479,18 +498,22 @@ class Toolbox:
         )
 
     def _in_folder(
-        self, account: Account, folder: str, model: str, tier: str = ""
+        self, account: Account, folder: str, model: str, tier: str = "", web: bool = False
     ) -> Conversation:
         # Starting with write access would make Codex mark the folder as trusted in the user's
         # settings, so the thread starts read-only and only the turn may get more.
+        config = account.codex.locked(folder, shell_tool=True)
+        if web:
+            config["web_search"] = "live"
+        rules = f"{CODE_RULES}\n\n{WEB_RULES}" if web else CODE_RULES
         return account.runs.open(
             model=model,
             cwd=folder,
             sandbox="read-only",
-            developerInstructions=CODE_RULES,
+            developerInstructions=rules,
             # review/start has no turn override. Its thread is single-use.
             **({"serviceTier": tier} if tier else {}),
-            config=account.codex.locked(folder, shell_tool=True),
+            config=config,
         )
 
     # -- live voice --------------------------------------------------------------------
@@ -687,12 +710,25 @@ class Toolbox:
                 "quota": run.quota, "tier": run.about.get("requested_service_tier"),
             })
         if args.get("refresh_limits"):
-            names = self.accounts.names()
-            selected = args.get("account") or DEFAULT
-            if selected not in names:
-                raise ToolError("Unknown account for quota refresh.")
-            self.accounts.get(selected).codex.limits(fresh=True)
-        return {"jobs": jobs, "limits": monitor_limits()}
+            selected = (args.get("account") or DEFAULT).strip() or DEFAULT
+            try:
+                owner = self.accounts.get(selected)
+            except ToolError:
+                raise ToolError("Unknown account for quota refresh.") from None
+            owner.codex.limits(fresh=True)
+        with self._live_lock:
+            active_live = next((c for c in reversed(self._live) if c.status != "ended"), None)
+        live_info = (
+            {"live_id": active_live.id, "account": active_live.account, "status": active_live.status}
+            if active_live
+            else None
+        )
+        return {
+            "jobs": jobs,
+            "limits": monitor_limits(),
+            "accounts": self.accounts.names(),
+            "live": live_info,
+        }
 
     def job_status(self, args: dict[str, Any], call: Call) -> Any:
         job_id = (args.get("job_id") or "").strip()
@@ -757,6 +793,8 @@ class Toolbox:
             raise ToolError("origin must be an Antigravity conversation UUID.") from None
         ignored = ("wait_seconds", "preview", "account")
         asked = {name: value for name, value in args.items() if name not in ignored}
+        if origin:
+            asked["origin"] = origin
         pool = args.get("_pool", [])
         key = fingerprint(kind, asked, *raws)
         # The preferred account can recover while the original job is still running.
@@ -1000,6 +1038,12 @@ def _project(folder: str, in_git: bool) -> str:
     return real
 
 
+def _monitor_html() -> str:
+    override = (os.environ.get("CHATGPT_MCP_MONITOR_HTML") or "").strip()
+    path = Path(os.path.expanduser(override)) if override else Path(__file__).with_name("monitor.html")
+    return path.read_text(encoding="utf-8")
+
+
 def build(box: Toolbox) -> list[Tool]:
     wait = _whole("How long to wait here; after that you get a job_id. Default 540.", 0, 540)
     model = _string("Model ID from chatgpt_models. Default: the best fit.")
@@ -1021,13 +1065,18 @@ def build(box: Toolbox) -> list[Tool]:
         Tool(
             "chatgpt_ask",
             "Ask ChatGPT",
-            "Ask a ChatGPT model and return its answer, optionally about pictures or recordings, "
-            "with web search, or as JSON. USES THE PLAN'S LIMIT, not money. The model sees only "
-            "what you pass, not this conversation, and can't touch files or run commands. To "
-            "follow up, pass the conversation ID from the answer.",
+            "Ask a ChatGPT model and return its answer, optionally about local text/code files, "
+            "pictures or recordings, with web search, or as JSON. USES THE PLAN'S LIMIT, not "
+            "money. The model sees only what you pass (plus attached files), not this conversation, "
+            "and can't run commands. To follow up, pass the conversation ID from the answer.",
             {
                 "prompt": _string("The whole request, including any context the model needs."),
                 "system": _string("Standing instructions for the answer. Optional."),
+                "files": _paths(
+                    "Absolute paths of local UTF-8 text or code files to read and attach as "
+                    "context (up to 10 files, 256 KB total).",
+                    10,
+                ),
                 "images": _paths("Absolute paths of pictures (png, jpg, gif, webp).", 10),
                 "audio": _paths("Absolute paths of recordings (wav, mp3, m4a, webm, ogg).", 5),
                 "web": _flag("Let it search the web. Default false."),
@@ -1141,8 +1190,8 @@ def build(box: Toolbox) -> list[Tool]:
             "chatgpt_review_code",
             "Review code changes",
             "Let Codex review the changes in a Git repository: the uncommitted ones, a branch "
-            "against its base, or one commit. It changes nothing. USES THE PLAN'S LIMIT, not "
-            "money, and sends the code it reads to OpenAI.",
+            "against its base, or one commit. Read-only; it changes nothing. USES THE PLAN'S "
+            "LIMIT, not money.",
             {
                 "folder": _string("Absolute path of the repository."),
                 "base_branch": _string("Review the current branch against this one, such as main."),
@@ -1161,10 +1210,11 @@ def build(box: Toolbox) -> list[Tool]:
         Tool(
             "chatgpt_code_task",
             "Give Codex a coding task",
-            "Let Codex work in a project folder: explain, search, plan or, with access=edit, "
-            "change files. USES THE PLAN'S LIMIT, not money, and sends the code it reads to "
-            "OpenAI. It has no network and never commits. Use access=edit only when the user "
-            "wants Codex to change the files.",
+            "Let Codex work in a project folder: explain, search, plan, research or, with "
+            "access=edit, change files. USES THE PLAN'S LIMIT, not money. Never commits. "
+            "Network and web search are off by default; set network=true or web=true when "
+            "live lookups or CLI network commands are needed. Use access=edit only when the "
+            "user wants Codex to change files.",
             {
                 "folder": _string("Absolute path of the project folder."),
                 "task": _string("What to do, with everything it needs to know."),
@@ -1174,6 +1224,11 @@ def build(box: Toolbox) -> list[Tool]:
                     "read",
                     "edit",
                 ),
+                "network": _flag(
+                    "Allow sandboxed commands (such as gh, curl, git fetch) to access the "
+                    "network. Default false."
+                ),
+                "web": _flag("Allow Codex built-in web search during the task. Default false."),
                 "model": model,
                 "reasoning_effort": effort,
                 "account": account,
@@ -1248,8 +1303,8 @@ def build(box: Toolbox) -> list[Tool]:
             },
             box.monitor,
             read_only=True,
-            view=("ui://is-chatgpt-mcp/jobs.html",
-                  Path(__file__).with_name("monitor.html").read_text(encoding="utf-8")),
+            view=("ui://is-chatgpt-mcp/jobs.html", _monitor_html),
+            hide_floating_composer=True,
         ),
         Tool(
             "chatgpt_job_status",

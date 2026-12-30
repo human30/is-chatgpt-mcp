@@ -33,6 +33,13 @@ class OriginTest(unittest.TestCase):
         args = dict(ToolName="chatgpt_ask", ServerName="is-chatgpt-mcp_cli", Arguments={"prompt": "x"})
         updated = hook("call_mcp_tool", **args)["overwrite"]["Arguments"]
         self.assertEqual(updated, {"prompt": "x", "origin": ORIGIN})
+        null_args = dict(ToolName="chatgpt_ask", ServerName="is-chatgpt-mcp_cli", Arguments=None)
+        self.assertEqual(hook("call_mcp_tool", **null_args)["overwrite"]["Arguments"], {"origin": ORIGIN})
+        str_args = dict(ToolName="chatgpt_ask", ServerName="is-chatgpt-mcp_cli", Arguments='{"prompt":"s"}')
+        self.assertEqual(
+            json.loads(hook("call_mcp_tool", **str_args)["overwrite"]["Arguments"]),
+            {"prompt": "s", "origin": ORIGIN},
+        )
         args["ServerName"] = "other"
         self.assertEqual(hook("call_mcp_tool", **args), {"decision": "allow"})
         self.assertEqual(hook("mcp_else_chatgpt_ask"), {"decision": "allow"})
@@ -47,7 +54,11 @@ class MonitorOrderTest(unittest.TestCase):
                                 talk=SimpleNamespace(id="talk-x"), can_steer=False,
                                 quota={}, about={}) for i in range(11)]
         owner = SimpleNamespace(name="test", runs=SimpleNamespace(snapshot=lambda: runs))
-        box = SimpleNamespace(accounts=SimpleNamespace(opened=lambda: [owner]))
+        box = SimpleNamespace(
+            accounts=SimpleNamespace(opened=lambda: [owner], names=lambda: ["test"]),
+            _live=[],
+            _live_lock=threading.Lock(),
+        )
         rows = Toolbox.monitor(box, {}, None)["jobs"]
         self.assertEqual([r["job_id"] for r in rows], ["0"] + list(map(str, range(10, 1, -1))))
 
@@ -62,13 +73,22 @@ class MonitorTest(CodexCase):
         uri = view["_meta"]["ui"]["resourceUri"]
         entries = view["_meta"]["com.google.antigravity/ui"]["entrypoints"]
         self.assertEqual({e["type"] for e in entries}, {"aux_pane", "global"})
-        self.assertEqual(self.client.request("resources/list")["result"]["resources"][0]["uri"], uri)
+        aux = next(e for e in entries if e["type"] == "aux_pane")
+        self.assertTrue(aux.get("hideFloatingComposer"))
+        listed = self.client.request("resources/list")["result"]["resources"][0]
+        self.assertEqual(listed["uri"], uri)
+        self.assertEqual(listed["_meta"], {"ui": {"prefersBorder": False}})
         res = self.client.request("resources/read", {"uri": uri, "_meta": MODERN})
         page = res["result"]["contents"][0]
         self.assertEqual(page["mimeType"], "text/html;profile=mcp-app")
+        self.assertEqual(page["_meta"], {"ui": {"prefersBorder": False}})
         self.assertIn("ui/initialize", page["text"])
+        self.assertIn("styles?.variables", page["text"])
         self.assertIn("error", self.client.request("resources/read", {"uri": "file:///etc/passwd"}))
-        self.assertEqual(self.client.said("chatgpt_monitor")["jobs"], [])
+        mon = self.client.said("chatgpt_monitor")
+        self.assertEqual(mon["jobs"], [])
+        self.assertEqual(mon["accounts"], ["default"])
+        self.assertIsNone(mon["live"])
         self.assertFalse(self.fake.seen)
 
     @unittest.skipUnless(os.name == "posix", "uses POSIX advisory locks")
@@ -100,8 +120,11 @@ class MonitorTest(CodexCase):
         self.assertFalse(list(folder.glob("job-*")))
 
     def test_manual_quota_refresh_without_inference(self):
-        self.assertEqual(self.client.said("chatgpt_monitor")["limits"], [])
-        view = self.client.said("chatgpt_monitor", {"refresh_limits": True})
+        clean_home = Path(self.folder) / "clean-home"
+        clean_home.mkdir()
+        client = self.start(HOME=str(clean_home))
+        self.assertEqual(client.said("chatgpt_monitor")["limits"], [])
+        view = client.said("chatgpt_monitor", {"refresh_limits": True})
         self.assertEqual(view["limits"][0]["secondary"]["left"], 60)
         self.assertEqual(self.fake.asked(), [])
 

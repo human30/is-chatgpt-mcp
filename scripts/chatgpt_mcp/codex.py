@@ -282,6 +282,10 @@ class Connection:
             self._process.wait(5)
         except (OSError, ValueError, subprocess.TimeoutExpired):
             self._process.kill()
+            try:
+                self._process.wait(2)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
 
 
 class Measurement:

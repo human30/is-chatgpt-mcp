@@ -139,6 +139,48 @@ def load_media(ref: str, kinds: tuple[str, ...], max_bytes: int) -> tuple[bytes,
     return raw, name, mime
 
 
+def _is_unsafe_location(folder: str, name: str = "", *, block_hidden_name: bool = True) -> bool:
+    real = os.path.realpath(folder)
+    parts = {part.lower() for part in real.replace("\\", "/").split("/")}
+    system = any(real == d or real.startswith(d + "/") for d in _SYSTEM_DIRS)
+    windows = bool(re.match(r"^[a-z]:[\\/](windows|program files|programdata)", real, re.IGNORECASE))
+    library = os.path.join(os.path.realpath(os.path.expanduser("~")), "Library") + os.sep
+    cloud = (library + "Mobile Documents", library + "CloudStorage")
+    in_library = (real + os.sep).startswith(library) and not real.startswith(cloud)
+    hidden = block_hidden_name and name.startswith(".")
+    return system or windows or in_library or bool(parts & _PRIVATE_DIRS) or hidden
+
+
+def load_text_file(ref: str, max_bytes: int) -> tuple[str, str, bytes]:
+    """Read a local UTF-8 text/code file safely, refusing binary, URLs and credential folders."""
+    value = ref.strip()
+    if re.match(r"^(https?|ftp|data):", value, re.IGNORECASE):
+        raise ToolError("Only local text file paths are accepted in files.")
+    path = _expand(value)
+    if not os.path.isfile(path):
+        raise ToolError(f"File not found: {path}")
+    real = os.path.realpath(path)
+    name = os.path.basename(path)
+    if _is_unsafe_location(os.path.dirname(real), name, block_hidden_name=False):
+        raise ToolError(f"Files in system or credential folders are not read ({path}).")
+    if os.path.getsize(real) > max_bytes:
+        raise ToolError(f"{name} is larger than the limit of {max_bytes // 1024} KB.")
+    try:
+        with open(real, "rb") as handle:
+            raw = handle.read(max_bytes + 1)
+    except OSError as exc:
+        raise ToolError(f"Could not read {path}: {exc.strerror}") from None
+    if len(raw) > max_bytes:
+        raise ToolError(f"{name} is larger than the limit of {max_bytes // 1024} KB.")
+    if b"\x00" in raw or sniff(raw):
+        raise ToolError(f"{name} looks like a binary or media file; pass it in images/audio or omit it.")
+    try:
+        content = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ToolError(f"{name} is not valid UTF-8 text, so it was not sent.") from None
+    return name, content, raw
+
+
 def data_url(raw: bytes, mime: str) -> str:
     return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
 
@@ -189,13 +231,7 @@ class Outputs:
         own = os.path.realpath(self.default_dir)
         if real == own or real.startswith(own + os.sep):
             return
-        parts = {part.lower() for part in real.replace("\\", "/").split("/")}
-        system = any(real == d or real.startswith(d + "/") for d in _SYSTEM_DIRS)
-        windows = re.match(r"^[a-z]:[\\/](windows|program files|programdata)", real, re.IGNORECASE)
-        library = os.path.join(os.path.realpath(os.path.expanduser("~")), "Library") + os.sep
-        cloud = (library + "Mobile Documents", library + "CloudStorage")
-        in_library = (real + os.sep).startswith(library) and not real.startswith(cloud)
-        if system or windows or in_library or parts & _PRIVATE_DIRS or name.startswith("."):
+        if _is_unsafe_location(folder, name, block_hidden_name=True):
             raise ToolError(
                 f"Results are not saved in system or credential folders ({folder}). "
                 "Nothing was sent."

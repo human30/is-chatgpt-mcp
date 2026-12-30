@@ -269,7 +269,7 @@ class Accounts:
         account = self.get(name)
         if account.name == DEFAULT:
             raise ToolError("default is the user's own Codex sign-in; `codex logout` ends it.")
-        if any(run.status == "running" for run in account.runs.recent()):
+        if any(run.status == "running" for run in account.runs.all_snapshot()):
             raise ToolError(f"{account.name} is still working. Wait for its job or stop it first.")
         with self._lock:
             if self._signing and self._signing.name == account.name:
@@ -278,6 +278,9 @@ class Accounts:
                 account.codex.ask("account/logout", None, 20)
             except ToolError:
                 pass  # Signed out already, or offline: the folder with the sign-in goes anyway.
+            for run in account.runs.workspace_snapshot():
+                if not run.done.is_set():
+                    run.talk.connection.close()
             account.codex.close()
             self._open.pop(account.name, None)
             _delete(self._folder(account.name))

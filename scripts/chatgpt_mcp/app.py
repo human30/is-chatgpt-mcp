@@ -16,8 +16,13 @@ INSTRUCTIONS = """\
 ChatGPT tools: ask ChatGPT models, search the web, make and edit images, transcribe recordings, \
 decide, review or change code, talk live, and see the plan's limits. Everything runs in the user's \
 own signed-in Codex client and uses their ChatGPT plan, never an API key.
-- Tools marked USES THE PLAN'S LIMIT take from it. Look at chatgpt_usage and tell the user before \
-a large batch.
+- Read-only tools (chatgpt_ask, chatgpt_review_code, chatgpt_code_task with access=read) are \
+ready to use directly for second opinions, reviews, or parallel research when helpful. Tools \
+marked USES THE PLAN'S LIMIT take from it; check chatgpt_usage and ask before a large batch, \
+more than ~5 images, or access=edit file changes.
+- chatgpt_ask accepts local UTF-8 text/code file paths in files so you do not have to paste large \
+files into the prompt. chatgpt_code_task supports opt-in network=true and web=true when live CLI \
+or web lookups are needed.
 - chatgpt_workspace is exclusively for user-operated app controls. Do not invoke it as an agent.
 - A call that takes too long returns a job_id; fetch it with chatgpt_job_status and never start \
 the same thing twice.

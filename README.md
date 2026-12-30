@@ -33,7 +33,7 @@ To update, run the install command again. Without the `agy` command, clone the r
 
 | You want | Tool | Plan limit |
 | --- | --- | --- |
-| Ask a model (with images, recordings, follow-ups, JSON answers) | `chatgpt_ask` | uses it |
+| Ask a model (with local text/code files, images, recordings, follow-ups, JSON answers) | `chatgpt_ask` | uses it |
 | An answer from the web | `chatgpt_ask` with `web` | uses it |
 | Transcribe a recording (up to 20 minutes and 50 MB a file) | `chatgpt_transcribe` | uses it |
 | Yes/no, a choice or a score for a text | `chatgpt_decide` | uses a little |
@@ -125,8 +125,8 @@ The account that Codex is already signed in to is called `default`. With one acc
 - **Extra credits stay off.** Codex can go on with credits you bought once the limit is used up. This server stops before that, unless you set `CHATGPT_MCP_ALLOW_CREDITS=on`. One gap: a job that is already running when the limit runs out can still use credits.
 - **It never reads a password or token.** It talks to the official `codex` command, and only Codex knows the sign-in.
 - **It doesn't pay twice.** A job goes on after a time-out, and the same request gets that job's result.
-- **Questions can't see your computer.** Asking, transcription, images and live voice get no files and no commands. Your other Codex MCP servers, hooks and skills are switched off for them.
-- **Code tasks only read by default.** They change files only with `access: edit` and only inside a Git folder, without internet access. Codex's sandbox limits writing, not reading, so it can read files outside the folder.
+- **Questions can't browse your computer.** Asking, transcription, images and live voice get no commands and only see the exact local files or media you explicitly pass. Your other Codex MCP servers, hooks and skills are switched off for them.
+- **Code tasks only read and stay offline by default.** They change files only with `access: edit` and only inside a Git folder, and access the network or web search only when `network: true` or `web: true` is passed. Codex's sandbox limits writing, not reading, so it can read files outside the folder.
 - **Only real media files are sent**, judged by their content and not their name. Existing files are never overwritten.
 - **Delegated jobs are ephemeral; personal workspace conversations persist in Codex history.** Whether OpenAI trains on what you send follows the data settings of your ChatGPT account.
 

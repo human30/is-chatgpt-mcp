@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import stat
 import sys
 import tempfile
+import threading
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -75,13 +77,14 @@ def _counts(viewer):
     folder = _folder()
     counts = {"here": 0, "other": 0, "?": 0}
     if folder is not None:
+        now = time.time()
         for path in folder.glob("job-.starting-*"):
             with suppress(OSError):
-                info = path.lstat()
-                if not stat.S_ISREG(info.st_mode) or info.st_size or info.st_uid != os.getuid():
-                    continue
                 fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                 try:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_size or info.st_uid != os.getuid():
+                        continue
                     # Concurrent readers can share the lock. Only a live job holds it exclusively.
                     fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
                     path.unlink()  # An unlocked marker survived a terminated server.
@@ -93,6 +96,20 @@ def _counts(viewer):
                         counts["here" if tag == viewer else "other"] += 1
                 finally:
                     os.close(fd)
+        for pattern in (".starting-*", ".limits-*"):
+            for stale in folder.glob(pattern):
+                with suppress(OSError):
+                    info = stale.lstat()
+                    if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                            and now - info.st_mtime > 60):
+                        fd = os.open(stale, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                            stale.unlink(missing_ok=True)
+                        except BlockingIOError:
+                            pass
+                        finally:
+                            os.close(fd)
     return counts
 
 
@@ -107,6 +124,11 @@ def _cache_name(account):
     return None
 
 
+def _clean_percent(value):
+    rounded = round(max(0.0, min(100.0, float(value))), 1)
+    return int(rounded) if rounded.is_integer() else rounded
+
+
 def _windows(bucket, now, *, raw=False):
     """Allowlist the same fields on both sides of the cache boundary."""
     windows = {}
@@ -117,15 +139,18 @@ def _windows(bucket, now, *, raw=False):
         minutes = window.get("windowDurationMins" if raw else "minutes")
         percent = window.get("usedPercent" if raw else "left")
         reset = window.get("resetsAt" if raw else "resets_at")
-        if (type(minutes) is int and 0 < minutes <= 2**31 - 1
-                and type(percent) in (int, float) and 0 <= percent <= 100
-                and type(reset) in (int, float) and now < reset < 253402300800):
-            windows[name] = {"minutes": minutes, "left": 100 - percent if raw else percent,
-                             "resets_at": reset}
+        if (type(minutes) in (int, float) and math.isfinite(minutes) and 0 < minutes <= 2**31 - 1
+                and type(percent) in (int, float) and math.isfinite(percent) and 0 <= percent <= 100
+                and type(reset) in (int, float) and math.isfinite(reset)
+                and now < reset < 253402300800):
+            mins = int(minutes) if float(minutes).is_integer() else minutes
+            left = _clean_percent(100.0 - percent if raw else percent)
+            windows[name] = {"minutes": mins, "left": left, "resets_at": reset}
     return windows
 
 
 _local = {}
+_local_lock = threading.Lock()
 
 
 def monitor_limits():
@@ -134,7 +159,9 @@ def monitor_limits():
         return cached_limits()  # Deletions by other servers must be authoritative.
     rows = {}
     now = time.time()
-    for alias, row in _local.copy().items():
+    with _local_lock:
+        snapshot = list(_local.items())
+    for alias, row in snapshot:
         windows = _windows(row, now)
         if windows and row["at"] > rows.get(alias, {}).get("at", 0):
             rows[alias] = {"account": alias, "at": row["at"], **windows}
@@ -150,11 +177,15 @@ def save_limits(account, limits):
         return
     now = time.time()
     windows = _windows(bucket, now, raw=True)
-    _local.pop(account, None)
     if not folder:
-        if windows:
-            _local[account] = {"account": account, "at": now, **windows}
+        with _local_lock:
+            if windows:
+                _local[account] = {"account": account, "at": now, **windows}
+            else:
+                _local.pop(account, None)
         return
+    with _local_lock:
+        _local.pop(account, None)
     path = folder / filename
     with suppress(OSError):
         if not windows:
@@ -202,11 +233,19 @@ def _duration(minutes):
     return f"{minutes}m"
 
 
+def _age(seconds):
+    minutes = max(0, int(seconds // 60))
+    if minutes >= 1440:
+        return f"{minutes // 1440}d"
+    if minutes >= 60:
+        return f"{minutes // 60}h"
+    return f"{minutes}m"
+
+
 def _quota(row):
     windows = (row[k] for k in ("primary", "secondary") if k in row)
     left = " · ".join(f"{_duration(w['minutes'])} {w['left']:g}%" for w in windows)
-    age = int((time.time() - row["at"]) // 60)
-    return f"{row['account']} {left} left ({_duration(age)} ago)"
+    return f"{row['account']} {left} left ({_age(time.time() - row['at'])} ago)"
 
 
 if __name__ == "__main__":

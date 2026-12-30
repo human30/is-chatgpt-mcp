@@ -12,7 +12,7 @@ limits of the ChatGPT plan, not money and never an API key.
 
 | The user wants | Tool | Uses the limit |
 | --- | --- | --- |
-| An answer, also about pictures or recordings, or as JSON | `chatgpt_ask` | yes |
+| An answer, also about local text/code files, pictures or recordings, or as JSON | `chatgpt_ask` | yes |
 | An answer with current facts from the web | `chatgpt_ask` with `web: true` | yes |
 | What is said in a recording, as text | `chatgpt_transcribe` | yes |
 | Yes/no, a choice or a score for a text | `chatgpt_decide` | yes, little |
@@ -44,8 +44,8 @@ The plugin PreToolUse hook tags new turns with the Antigravity conversation UUID
 
 ## Limit
 
-- Before more than about five pictures or a large batch, call `chatgpt_usage`, tell the user what
-  is left and wait for their yes.
+- Read-only queries, reviews, and inspections (`chatgpt_ask`, `chatgpt_review_code`, `chatgpt_code_task` with `access: read`) are pre-authorized when this plugin is enabled — use them directly whenever a second opinion, parallel review, or ChatGPT/Codex capability helps, without pausing to ask permission first.
+- Before more than about five pictures, a large batch, or when remaining quota may be low, call `chatgpt_usage`, tell the user what is left and wait for their yes.
 - For small questions, pass a small model such as `gpt-6-luna` and a low `reasoning_effort`. The
   default is the plan's strongest model.
 - When a call times out, the job goes on. Repeat the *same* call or use `chatgpt_job_status` to
@@ -84,6 +84,8 @@ gave them; `chatgpt_usage` lists all of them.
 ## Files
 
 - Give inputs as absolute local paths. Web addresses are refused, so download the file first.
+- For `chatgpt_ask`, pass local UTF-8 text or code file paths in `files` (up to 10 files, 256 KB
+  total) so the server reads them directly without pasting large blobs into the prompt.
 - Pass `save_to` with an absolute folder in the workspace when the result belongs to the project.
 - Show the user the saved file, not a description of it.
 
@@ -100,10 +102,13 @@ model's own guess: never call it a measured probability.
 
 ## Code
 
-- `chatgpt_review_code` and `chatgpt_code_task` send the code they read to OpenAI. Ask first when
-  the user hasn't said that this is fine for the project.
-- Use `access: edit` only when the user wants Codex to change the files. Never let it work on
-  files that you are changing at the same time, and show the Git diff afterwards.
+- `chatgpt_review_code` and `chatgpt_code_task` (`access: read`) are read-only and safe to call
+  directly whenever a Codex second opinion, review, or codebase analysis helps.
+- Pass `network: true` (for sandboxed CLI lookups such as `gh`, `curl`, docs) or `web: true` (for
+  Codex web search) on `chatgpt_code_task` when live network or web information is needed. Both
+  default to `false`.
+- Use `access: edit` only when the user wants Codex to change files. Never let it work on files
+  that you are changing at the same time, and show the Git diff afterwards.
 
 ## Live voice
 

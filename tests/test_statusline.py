@@ -157,3 +157,16 @@ class StatusLineTest(unittest.TestCase):
             statusline.save_limits("default", limits(time.time() + 60))
         self.assertEqual(statusline.cached_limits(), previous)
         self.assertEqual(len(list(self.folder.iterdir())), 1)
+
+    def test_age_formatting_float_minutes_and_rounding(self):
+        self.assertEqual(statusline._age(-10), "0m")
+        self.assertEqual(statusline._age(65 * 60), "1h")
+        self.assertEqual(statusline._age(1500 * 60), "1d")
+        now = int(time.time())
+        payload = {"rateLimits": {
+            "primary": {"windowDurationMins": 300.0, "usedPercent": 99.7, "resetsAt": now + 120},
+        }}
+        statusline.save_limits("default", payload)
+        row, = statusline.cached_limits()
+        self.assertEqual(row["primary"]["minutes"], 300)
+        self.assertEqual(row["primary"]["left"], 0.3)
