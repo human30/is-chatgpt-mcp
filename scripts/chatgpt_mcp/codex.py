@@ -1,6 +1,6 @@
 """Talks to the user's own Codex client through ``codex app-server``.
 
-The ChatGPT sign-in stays where OpenAI's client keeps it: this file never reads, holds or sends
+The sign-in of this way stays where OpenAI's client keeps it: this file never reads, holds or sends
 a credential. It starts the installed ``codex`` command and exchanges JSON lines with it, the
 interface OpenAI documents at https://learn.chatgpt.com/docs/app-server.
 """
@@ -62,6 +62,14 @@ class RpcFailed(Exception):
     """Codex answered a request with an error."""
 
 
+class NoCodex(ToolError):
+    """The Codex CLI is not installed."""
+
+
+class NotSignedIn(ToolError):
+    """Codex is there, but without a sign-in."""
+
+
 class PlanExhausted(ToolError):
     """Confirmed included-quota exhaustion, before any work was submitted."""
 
@@ -86,6 +94,11 @@ class Settings:
         order = read("CHATGPT_MCP_ACCOUNT_ORDER")
         self.account_order = order.split(",") if order else []
         self.allow_credits = read("CHATGPT_MCP_ALLOW_CREDITS").lower() in ("on", "1", "true", "yes")
+
+    @property
+    def private_dirs(self) -> tuple[str, ...]:
+        """Where sign-ins are kept, so nothing is ever read from or written to there."""
+        return self.accounts_dir, os.path.abspath(os.path.expanduser(self.codex_home))
 
     @property
     def empty_dir(self) -> str:
@@ -118,10 +131,21 @@ def find_codex(settings: Settings) -> str:
     found = shutil.which("codex")
     if found:
         return found
-    raise ToolError(
-        f"The Codex CLI is not installed on this computer. The user can install it from {INSTALL} "
-        "and sign in with `codex login`, choosing ChatGPT."
+    raise NoCodex(
+        "The Codex CLI is not installed on this computer. Questions, pictures to look at, web "
+        "search and decisions work without it: chatgpt_add_account opens OpenAI's sign-in page. "
+        "Making images, transcription, live voice and code work need Codex, which the user can "
+        f"install from {INSTALL} and sign in to with `codex login`, choosing ChatGPT."
     )
+
+
+def has_codex(settings: Settings) -> bool:
+    try:
+        return bool(find_codex(settings))
+    except NoCodex:
+        return False
+    except ToolError:
+        return True  # A wrong CHATGPT_MCP_CODEX is a mistake to hear about, not a missing Codex.
 
 
 def environment(home: str = "") -> dict[str, str]:
@@ -136,6 +160,8 @@ def environment(home: str = "") -> dict[str, str]:
 
 class Connection:
     """One running ``codex app-server`` and everything that waits for its messages."""
+
+    steers = True
 
     def __init__(self, command: list[str], cwd: str, on_account: Watcher, home: str = ""):
         self._on_account = on_account
@@ -404,14 +430,15 @@ class Codex:
             return account
         found = self.ask("account/read", {"refreshToken": False}).get("account")
         if not isinstance(found, dict) and self.home:
-            raise ToolError(
+            raise NotSignedIn(
                 f"The account {self.name} is not signed in any more. chatgpt_add_account with the "
                 "same name opens OpenAI's sign-in page again."
             )
         if not isinstance(found, dict):
-            raise ToolError(
+            raise NotSignedIn(
                 "Codex is not signed in. The user can run `codex login` in a terminal and choose "
-                "ChatGPT."
+                "ChatGPT. For questions and web search only, chatgpt_add_account with "
+                "without_codex=true signs in through the browser instead."
             )
         if found.get("type") != "chatgpt" and self.home:
             raise ToolError(

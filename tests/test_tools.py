@@ -420,9 +420,11 @@ class CodeTest(CodexCase):
         }
         self.fake.answers = [[says(json.dumps(verdict))], [says(json.dumps(verdict))]]
         said, _ = self.answer(
-            "chatgpt_review_code", {"folder": self.project, "service_tier": "priority"}
+            "chatgpt_review_code",
+            {"folder": self.project, "service_tier": "priority", "reasoning_effort": "high"},
         )
         self.assertEqual(self.fake.asked()[0].get("service_tier"), "priority")
+        self.assertEqual(self.fake.asked()[0]["reasoning"]["effort"], "high")
         self.assertIn("One problem.", said)
         self.assertIn("Wrong number", said)
         self.answer("chatgpt_review_code", {"folder": self.project, "base_branch": "main"})
@@ -474,6 +476,29 @@ class CodeTest(CodexCase):
         self.assertEqual(self.read(os.path.join(facts["worktree"], "iso.txt")), b"iso\n")
         self.assertIn("iso.txt", facts["diff_stat"])
         self.assertFalse(os.path.exists(os.path.join(self.project, "iso.txt")))
+
+    def test_a_worktree_stays_only_when_it_holds_something(self):
+        kept = os.path.join(self.folder, "data", "worktrees")
+        task = {"folder": self.project, "task": "x", "access": "edit", "worktree": True}
+        self.fake.used = 100
+        self.assertIn("used up", self.client.refused("chatgpt_code_task", task, 40))
+        self.assertFalse(os.path.exists(kept))
+        self.fake.used = 12
+        client = self.start()  # The limit is remembered for a minute.
+        self.fake.hold.clear()
+        job = client.said("chatgpt_code_task", {**task, "wait_seconds": 0}, 40)
+        same = client.said("chatgpt_code_task", {**task, "wait_seconds": 0}, 40)
+        self.assertEqual(job["job_id"], same["job_id"])
+        self.assertEqual(len(os.listdir(kept)), 1)
+        self.fake.hold.set()
+        _, facts = self.answer("chatgpt_code_task", task, client)
+        self.assertNotIn("worktree", facts)
+        self.assertIn("removed again", facts["note"])
+        self.assertEqual(os.listdir(kept), [])
+        listed = subprocess.run(
+            ["git", "-C", self.project, "worktree", "list"], capture_output=True, text=True
+        )
+        self.assertEqual(len(listed.stdout.splitlines()), 1)
 
     def test_only_projects(self):
         home = os.path.expanduser("~")
