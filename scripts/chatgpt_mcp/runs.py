@@ -10,9 +10,10 @@ import secrets
 import threading
 import time
 from collections import OrderedDict
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Union
 
 from .codex import Codex, Connection, Measurement, RpcFailed
+from .direct import Direct, Line
 from .mcp_stdio import Call, ToolError
 
 MAX_RUNNING = 4
@@ -42,9 +43,9 @@ def fingerprint(*parts: Any) -> str:
 
 
 class Conversation:
-    """A Codex thread that can be asked more than once while this server runs."""
+    """A thread that can be asked more than once while this server runs."""
 
-    def __init__(self, connection: Connection, thread_id: str, model: str):
+    def __init__(self, connection: Union[Connection, Line], thread_id: str, model: str):
         self.id = f"talk-{secrets.token_hex(4)}"
         self.connection, self.thread_id, self.model = connection, thread_id, model
         self.busy = False
@@ -170,6 +171,7 @@ class Run:
     def can_steer(self) -> bool:
         return (
             self.kind in ("ask", "code")
+            and self.talk.connection.steers
             and bool(self.turn_id)
             and not self._stopping
             and not self._finishing.locked()
@@ -178,6 +180,8 @@ class Run:
     def steer(self, instruction: str) -> None:
         if not instruction.strip() or len(instruction) > 4000:
             raise ToolError("Give a non-empty instruction up to 4000 characters.")
+        if not self.talk.connection.steers:
+            raise ToolError("Only jobs of a Codex sign-in take instructions while they run.")
         with self._steer_lock:
             if not self.can_steer:
                 raise ToolError("This job is not accepting instructions. No new turn was started.")
@@ -256,8 +260,8 @@ def _why(error: Any) -> str:
 
 
 class Runs:
-    def __init__(self, codex: Codex):
-        self.codex = codex
+    def __init__(self, client: Union[Codex, Direct]):
+        self.client = client
         self._runs: OrderedDict[str, Run] = OrderedDict()
         self._talks: OrderedDict[str, Conversation] = OrderedDict()
         self._starting = 0
@@ -266,8 +270,8 @@ class Runs:
     # -- conversations --
 
     def open(self, **options: Any) -> Conversation:
-        connection = self.codex.connect()
-        started = self.codex.start_thread(connection, **options)
+        connection = self.client.connect()
+        started = self.client.start_thread(connection, **options)
         talk = Conversation(connection, started["thread"]["id"], str(started.get("model") or ""))
         with self._lock:
             self._talks[talk.id] = talk
@@ -291,7 +295,7 @@ class Runs:
         return talk
 
     def forget(self, talk: Conversation) -> None:
-        """Let Codex unload a thread that nobody will ask again."""
+        """Let go of a thread that nobody will ask again."""
         with self._lock:
             self._talks.pop(talk.id, None)
         talk.connection.watch(talk.thread_id, None)
@@ -338,7 +342,7 @@ class Runs:
                 continued.busy = True
         measurement: Optional[Measurement] = None
         try:
-            measurement = Measurement(self.codex, included_only)
+            measurement = Measurement(self.client, included_only)
             talk = continued or open_talk()
         except Exception:
             if measurement is not None:

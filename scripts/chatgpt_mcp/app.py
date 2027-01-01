@@ -9,15 +9,18 @@ import sys
 
 from . import __version__
 from .accounts import Accounts
-from .codex import Settings, find_codex
+from .codex import NoCodex, Settings, find_codex
 from .mcp_stdio import Call, Server, ToolError
 from .tools import Toolbox, build
 
 NAME = "is-chatgpt-mcp"
 INSTRUCTIONS = """\
 ChatGPT tools: ask ChatGPT models, search the web, make and edit images, transcribe recordings, \
-decide, review or change code, talk live, and see the plan's limits. Everything runs in the user's \
-own signed-in Codex client and uses their ChatGPT plan, never an API key.
+decide, review or change code, talk live, and see the plan's limits. Everything runs on the user's \
+own ChatGPT sign-in and uses their ChatGPT plan, never an API key.
+- There are two ways to sign in. With the Codex CLI everything here works. Without it, \
+chatgpt_add_account signs in through the browser, which covers chatgpt_ask (with pictures, text \
+files and web) and chatgpt_decide. The other tools say so when they miss Codex.
 - Read-only tools (chatgpt_ask, chatgpt_review_code, chatgpt_code_task with access=read) are \
 ready to use directly for second opinions, reviews, or parallel research when helpful. Tools \
 marked USES THE PLAN'S LIMIT take from it; check chatgpt_usage and ask before a large batch, \
@@ -41,7 +44,7 @@ so there are no tools for them."""
 
 
 def _redact(value: str) -> str:
-    return re.sub(r"(?i)(bearer\s+|\bsk-|\beyJ)[\w.\-]{8,}", r"\1[hidden]", value)
+    return re.sub(r"(?i)(bearer\s+|\bsk-|\beyJ|\brt[_.])[\w.\-]{8,}", r"\1[hidden]", value)
 
 
 def doctor() -> int:
@@ -50,6 +53,8 @@ def doctor() -> int:
     report: dict = {"version": __version__, "output_dir": settings.output_dir}
     try:
         report["codex_binary"] = find_codex(settings)
+    except NoCodex:
+        report["codex_binary"] = None  # Fine with an account that works without it.
     except ToolError as exc:
         report["codex_error"] = str(exc)
         print(json.dumps(report, ensure_ascii=False, indent=2))

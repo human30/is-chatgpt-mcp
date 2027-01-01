@@ -45,6 +45,9 @@ _SYSTEM_DIRS = (
     "/System", "/Library", "/Applications", "/private/etc", "/cores", "/opt/homebrew",
 )  # fmt: skip
 _PRIVATE_DIRS = frozenset({".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".git"})
+_SECRET_FILES = re.compile(
+    r"\.(netrc|git-credentials|npmrc|pypirc|env(\.(?!example$|sample$|template$).+)?)", re.IGNORECASE
+)
 
 
 def sniff(raw: bytes) -> str:
@@ -139,8 +142,13 @@ def load_media(ref: str, kinds: tuple[str, ...], max_bytes: int) -> tuple[bytes,
     return raw, name, mime
 
 
-def _is_unsafe_location(folder: str, name: str = "", *, block_hidden_name: bool = True) -> bool:
+def _is_unsafe_location(
+    folder: str, name: str = "", *, block_hidden_name: bool = True, private: tuple[str, ...] = ()
+) -> bool:
     real = os.path.realpath(folder)
+    for kept in map(os.path.realpath, private):
+        if os.path.normcase(real + os.sep).startswith(os.path.normcase(kept + os.sep)):
+            return True
     parts = {part.lower() for part in real.replace("\\", "/").split("/")}
     system = any(real == d or real.startswith(d + "/") for d in _SYSTEM_DIRS)
     windows = bool(re.match(r"^[a-z]:[\\/](windows|program files|programdata)", real, re.IGNORECASE))
@@ -151,8 +159,13 @@ def _is_unsafe_location(folder: str, name: str = "", *, block_hidden_name: bool 
     return system or windows or in_library or bool(parts & _PRIVATE_DIRS) or hidden
 
 
-def load_text_file(ref: str, max_bytes: int) -> tuple[str, str, bytes]:
-    """Read a local UTF-8 text/code file safely, refusing binary, URLs and credential folders."""
+def load_text_file(
+    ref: str, max_bytes: int, private: tuple[str, ...] = ()
+) -> tuple[str, str, bytes]:
+    """Read a local UTF-8 text/code file safely, refusing binary, URLs and credentials.
+
+    ``private`` names further folders whose files are never read.
+    """
     value = ref.strip()
     if re.match(r"^(https?|ftp|data):", value, re.IGNORECASE):
         raise ToolError("Only local text file paths are accepted in files.")
@@ -161,8 +174,15 @@ def load_text_file(ref: str, max_bytes: int) -> tuple[str, str, bytes]:
         raise ToolError(f"File not found: {path}")
     real = os.path.realpath(path)
     name = os.path.basename(path)
-    if _is_unsafe_location(os.path.dirname(real), name, block_hidden_name=False):
+    if _is_unsafe_location(
+        os.path.dirname(real), name, block_hidden_name=False, private=private
+    ):
         raise ToolError(f"Files in system or credential folders are not read ({path}).")
+    if _SECRET_FILES.fullmatch(name) or _SECRET_FILES.fullmatch(os.path.basename(real)):
+        raise ToolError(
+            f"{name} usually holds passwords or keys, so it is not sent. If it is needed, put the "
+            "harmless part into the prompt."
+        )
     if os.path.getsize(real) > max_bytes:
         raise ToolError(f"{name} is larger than the limit of {max_bytes // 1024} KB.")
     try:
@@ -178,6 +198,8 @@ def load_text_file(ref: str, max_bytes: int) -> tuple[str, str, bytes]:
         content = raw.decode("utf-8")
     except UnicodeDecodeError:
         raise ToolError(f"{name} is not valid UTF-8 text, so it was not sent.") from None
+    if re.search(r"-----BEGIN [A-Z ]*PRIVATE KEY-----", content):
+        raise ToolError(f"{name} holds a private key, so it was not sent.")
     return name, content, raw
 
 
@@ -199,8 +221,8 @@ def _expand(path: str) -> str:
 class Outputs:
     """Writes results into ``default_dir`` or where a call asks, never over an existing file."""
 
-    def __init__(self, default_dir: str):
-        self.default_dir = default_dir
+    def __init__(self, default_dir: str, private: tuple[str, ...] = ()):
+        self.default_dir, self._private = default_dir, private
 
     def plan(self, save_to: Optional[str], stem: str) -> tuple[str, str, Optional[str]]:
         """Resolve ``save_to`` to ``(folder, stem, extension asked for)`` and check it.
@@ -231,7 +253,7 @@ class Outputs:
         own = os.path.realpath(self.default_dir)
         if real == own or real.startswith(own + os.sep):
             return
-        if _is_unsafe_location(folder, name, block_hidden_name=True):
+        if _is_unsafe_location(folder, name, block_hidden_name=True, private=self._private):
             raise ToolError(
                 f"Results are not saved in system or credential folders ({folder}). "
                 "Nothing was sent."

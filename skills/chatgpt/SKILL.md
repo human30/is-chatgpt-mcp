@@ -1,12 +1,25 @@
 ---
 name: chatgpt
-description: How to use the ChatGPT tools well. Use when the user asks ChatGPT, GPT or Codex (지피티, 챗지피티, 코덱스) for an answer, a web search, a picture (이미지, 그림), a transcript (받아쓰기, STT), a decision (판단, 디시전), a code review or code change, a live voice chat (라이브, 음성 대화), how much of the ChatGPT plan's limit is left (한도, 쿼터, 사용량), or to register or pick one of several ChatGPT accounts (계정 등록, 계정 추가, 다른 계정으로).
+description: How to use the ChatGPT tools well. Use when the user asks ChatGPT, GPT or Codex (지피티, 챗지피티, 코덱스) for an answer, a web search, a picture (이미지, 그림), a transcript (받아쓰기, STT), a decision (판단, 디시전), a code review or code change, a live voice chat (라이브, 음성 대화), how much of the ChatGPT plan's limit is left (한도, 쿼터, 사용량), to sign in to ChatGPT with or without Codex (로그인), or to register or pick one of several ChatGPT accounts (계정 등록, 계정 추가, 다른 계정으로).
 ---
 
 # ChatGPT
 
-The tools of this plugin's MCP server run the user's own signed-in Codex client. They use the
-limits of the ChatGPT plan, not money and never an API key.
+The tools of this plugin's MCP server run on the user's own ChatGPT sign-in. They use the limits
+of the ChatGPT plan, not money and never an API key.
+
+## Signing in
+
+- **With the Codex CLI** everything below works. The user installs it and runs `codex login`.
+- **Without Codex**, `chatgpt_add_account` signs in through the browser. That covers `chatgpt_ask`
+  (with pictures, text files and web) and `chatgpt_decide`. Recordings, images, live voice and code
+  need Codex, and the tools say so.
+- If nothing is set up yet, tell the user about both in a sentence or two and let them choose. To
+  sign in without Codex, call `chatgpt_add_account` (no name needed for the first account) and tell
+  them to sign in on OpenAI's page and allow the use of their plan. They type the password there,
+  never in the chat. If the answer says it is still waiting, call it again.
+- Afterwards, pass on what `next` says: questions now use their plan, and its use can be seen and
+  limited on ChatGPT's settings page.
 
 ## Which tool
 
@@ -29,6 +42,8 @@ limits of the ChatGPT plan, not money and never an API key.
 ## Limit
 
 - Read-only queries, reviews, and inspections (`chatgpt_ask`, `chatgpt_review_code`, `chatgpt_code_task` with `access: read`) are pre-authorized when this plugin is enabled — use them directly whenever a second opinion, parallel review, or ChatGPT/Codex capability helps, without pausing to ask permission first.
+- For an account without Codex, `chatgpt_usage` has no numbers, because OpenAI shows them only on
+  https://chatgpt.com/settings/usage. Give the user that link, and don't guess a reset time.
 - Before more than about five pictures, a large batch, or when remaining quota may be low, call `chatgpt_usage`, tell the user what is left and wait for their yes.
 - Stick to the default model (`gpt-6.3-astra` — omit `model`) rather than switching to smaller or
   older models; it gives the best quality per plan quota. Tune `reasoning_effort` to the task
@@ -50,15 +65,17 @@ limits of the ChatGPT plan, not money and never an API key.
 ## Accounts
 
 The account `default` is the Codex sign-in the computer already has. Others have the name the user
-gave them; `chatgpt_usage` lists all of them.
+gave them, or `main` for a first one without Codex; `chatgpt_usage` lists all of them. When none is
+named, `default` is used, or the first account without Codex where Codex is missing or signed out.
 
 - To add one, ask for a short name if the user gave none, call `chatgpt_add_account`, and tell them
   to pick the *other* account on OpenAI's page. They type the password there, never in the chat.
-  If the answer says it is still waiting, call it again with the same name.
+  If the answer says it is still waiting, call it again with the same name. It goes through Codex
+  if that is installed; pass `without_codex: true` only if the user wants it that way.
 - Pass `account` only when the user names an account, and keep to it for that piece of work. A
   conversation stays with the account it started on.
 - When there are several, say which account an answer came from.
-- A configured `CHATGPT_MCP_ACCOUNT_ORDER` applies to new jobs. For an explicitly requested
+- A configured `CHATGPT_MCP_ACCOUNT_ORDER` applies to new jobs and takes only Codex sign-ins. For an explicitly requested
   order, pass `account_order` (e.g. `["default", "work"]`) instead of `account`, never with a
   conversation. Only use accounts authorized for this material. Do not invent a pool, pool
   unrelated workspaces, or bypass restrictions. The server skips exhausted accounts before
@@ -91,13 +108,13 @@ model's own guess: never call it a measured probability.
 - `chatgpt_review_code` and `chatgpt_code_task` (`access: read`) are read-only and safe to call
   directly whenever a Codex second opinion, review, or codebase analysis helps.
 - For design challenges or targeted risk audits on `chatgpt_review_code`, pass
-  `mode: adversarial` and/or `focus`.
+  `mode: adversarial` and/or `focus`. It takes `reasoning_effort` too.
 - Pass `network: true` (for sandboxed CLI lookups such as `gh`, `curl`, docs) or `web: true` (for
   Codex web search) on `chatgpt_code_task` when live network or web information is needed. Both
   default to `false`.
 - Use `access: edit` only when the user wants Codex to change files. Pass `worktree: true` to
   isolate parallel edits in a detached Git worktree without touching the live working tree, and
-  review `diff_stat` / Git diff afterwards.
+  review `diff_stat` / Git diff afterwards. A worktree without changes is removed by itself.
 - While an `ask` or `code` job is running, `chatgpt_job_status` reports its sanitized `phase` and
   `steps`, and accepts `steer` to redirect the active turn without starting over.
 

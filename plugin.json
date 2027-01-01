@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "is-chatgpt-mcp",
   "displayName": "is-chatgpt-mcp",
-  "description": "Ask, search the web, make images, transcribe, talk live and review code through your own signed-in Codex CLI. Independent project, not affiliated with OpenAI.",
-  "version": "0.9.0",
+  "description": "Ask, search the web, make images, transcribe, talk live and review code on your own ChatGPT plan, with or without the Codex CLI. Not affiliated with OpenAI.",
+  "version": "0.10.0",
   "suggestedPrompts": [
     "How much of my ChatGPT plan's limit is left?",
     "Ask ChatGPT to draw a rainy alley in Seoul",

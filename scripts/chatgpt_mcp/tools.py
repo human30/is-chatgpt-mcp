@@ -1,4 +1,4 @@
-"""The tools an agent sees. Every model turn goes through the user's own Codex client."""
+"""The tools an agent sees. Every model turn runs on the user's own ChatGPT sign-in."""
 
 from __future__ import annotations
 
@@ -11,15 +11,18 @@ import struct
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from typing import Any, Callable, Optional
 
 from .accounts import DEFAULT, Account, Accounts, describe
-from .codex import Connection, PlanExhausted, plan_state, spend_limit, windows
+from .codex import INSTALL, Connection, PlanExhausted, plan_state, spend_limit, windows
+from .direct import Direct
 from .files import Outputs, data_url, extension, load_media, load_text_file, sniff, stamp
 from .live import LiveCall, open_in_browser
 from .mcp_stdio import Call, Tool, ToolError, text
 from .runs import Conversation, Run, fingerprint
+from .sign_in import USAGE_PAGE
 
 MIB = 1024 * 1024
 INLINE_CHARS = 30_000
@@ -147,7 +150,7 @@ class _AccountError(ToolError):
 class Toolbox:
     def __init__(self, accounts: Accounts):
         self.accounts, self.settings = accounts, accounts.settings
-        self.outputs = Outputs(self.settings.output_dir)
+        self.outputs = Outputs(self.settings.output_dir, self.settings.private_dirs)
         self._live: list[LiveCall] = []
         self._live_lock = threading.Lock()
         self._pool_lock = threading.Lock()
@@ -160,9 +163,12 @@ class Toolbox:
     # -- accounts ----------------------------------------------------------------------
 
     def on_account(
-        self, handler: Handler, *, pooled: bool = False
+        self, handler: Handler, *, pooled: bool = False, needs_codex: str = ""
     ) -> Callable[[dict[str, Any], Call], Any]:
-        """Give a tool the one account it works with, and name that account in its errors."""
+        """Give a tool the one account it works with, and name that account in its errors.
+
+        ``needs_codex`` says what the tool does when only Codex can do it.
+        """
 
         def run(args: dict[str, Any], call: Call) -> Any:
             if "account" in args:
@@ -186,6 +192,8 @@ class Toolbox:
                         raise _AccountError(account, exc) from None
                 raise ToolError("No included quota left. " + " ".join(errors))
             account = self._account(args)
+            if needs_codex:
+                self._codex_only(account, needs_codex)
             try:
                 return handler(account, args, call)
             except ToolError as exc:
@@ -194,6 +202,24 @@ class Toolbox:
                 raise
 
         return run
+
+    def _codex_only(self, account: Account, what: str) -> None:
+        if not account.direct:
+            return
+        if DEFAULT in self.accounts.names():
+            advice = (
+                "Codex's own sign-in, the account default, can do it. Ask the user first if they "
+                f"wanted {account.name}. If Codex isn't signed in yet, `codex login` does that."
+            )
+        else:
+            advice = (
+                f"The user can install Codex from {INSTALL} and sign in with `codex login`, "
+                "choosing ChatGPT. After that it works without naming an account."
+            )
+        raise ToolError(
+            f"Nothing was started. {what} needs the Codex CLI: OpenAI doesn't offer it to a "
+            f"sign-in without Codex, which the account {account.name} is. {advice}"
+        )
 
     def _account(self, args: dict[str, Any]) -> Account:
         talk_id = args.get("conversation")
@@ -215,8 +241,8 @@ class Toolbox:
     def add_account(self, args: dict[str, Any], call: Call) -> Any:
         opens = args.get("open_browser", True)
         show = open_in_browser if opens else (lambda page: False)
-        name = _required_text(args, "name")
-        return self.accounts.add(name, show, args.get("wait_seconds", 300), call)
+        seconds, way = args.get("wait_seconds", 300), args.get("without_codex")
+        return self.accounts.add(args.get("name") or "", show, seconds, call, way)
 
     def remove_account(self, args: dict[str, Any], call: Call) -> Any:
         account = self.accounts.get(_required_text(args, "name"))
@@ -270,14 +296,14 @@ class Toolbox:
             dynamicTools=[],
             baseInstructions=BASE,
             developerInstructions=rules,
-            config=account.codex.locked(),
+            config=account.client.locked(),
         )
 
     def _locked(
         self, account: Account, model: str, rules: str, web: bool = False, **features: bool
     ) -> Conversation:
         """A conversation with one built-in tool, and no files, commands or user servers."""
-        config = account.codex.locked(**features)
+        config = account.client.locked(**features)
         if web:
             config["web_search"] = "live"
         return account.runs.open(
@@ -294,10 +320,14 @@ class Toolbox:
 
     def ask(self, account: Account, args: dict[str, Any], call: Call) -> Any:
         prompt = _required_text(args, "prompt")
+        if args.get("audio"):
+            self._codex_only(account, "Listening to recordings")
         media, raws = self._media(args)
         attached, total_bytes = [], 0
         for path in args.get("files") or []:
-            name, content, raw = load_text_file(path, MAX_CONTEXT_FILE)
+            name, content, raw = load_text_file(
+                path, MAX_CONTEXT_FILE, self.settings.private_dirs
+            )
             total_bytes += len(raw)
             if total_bytes > MAX_CONTEXT_TOTAL:
                 raise ToolError(
@@ -472,12 +502,15 @@ class Toolbox:
                 parts.append(f"Specific focus:\n{focus}")
             target = {"type": "custom", "instructions": "\n\n".join(parts)}
         model = self._model(account, args.get("model"))
+        effort = self._effort(model, args.get("reasoning_effort"))
         return self._go(
             account,
             "review",
             args,
             [time.strftime("%Y%m%d%H%M").encode()],  # The code may have changed since.
-            lambda: self._in_folder(account, folder, model["model"], _tier(model, args)),
+            lambda: self._in_folder(
+                account, folder, model["model"], _tier(model, args), effort=effort.get("effort", "")
+            ),
             {"target": target, "delivery": "inline"},
             call,
             model=model,
@@ -494,37 +527,58 @@ class Toolbox:
         web = bool(args.get("web"))
         folder = _project(_required_text(args, "folder"), in_git=edit)
         model = self._model(account, args.get("model"))
-        work_dir = _create_worktree(folder, self.settings.data_dir) if use_worktree else folder
+        place = {"work_dir": folder, "worktree": ""}
         policy: dict[str, Any] = {"type": "readOnly", "networkAccess": net}
         if edit:
-            policy = {"type": "workspaceWrite", "writableRoots": [work_dir], "networkAccess": net}
+            policy = {"type": "workspaceWrite", "writableRoots": [folder], "networkAccess": net}
         turn = {
             "input": [{"type": "text", "text": task}],
             "sandboxPolicy": policy,
             **self._effort(model, args.get("reasoning_effort")),
         }
+
+        def open_talk() -> Conversation:
+            # Only now: a refused job or a repeated request must not leave a worktree behind.
+            if use_worktree:
+                place["worktree"] = place["work_dir"] = _create_worktree(
+                    folder, self.settings.data_dir
+                )
+                policy["writableRoots"] = [place["work_dir"]]
+            try:
+                return self._in_folder(account, place["work_dir"], model["model"], web=web)
+            except ToolError:
+                _drop_unused_worktree(place["worktree"])
+                raise
+
         return self._go(
             account,
             "code",
             args,
             [],
-            lambda: self._in_folder(account, work_dir, model["model"], web=web),
+            open_talk,
             turn,
             call,
             model=model,
             edits=edit,
-            work_dir=work_dir,
-            worktree=work_dir if use_worktree else "",
+            place=place,
         )
 
     def _in_folder(
-        self, account: Account, folder: str, model: str, tier: str = "", web: bool = False
+        self,
+        account: Account,
+        folder: str,
+        model: str,
+        tier: str = "",
+        web: bool = False,
+        effort: str = "",
     ) -> Conversation:
         # Starting with write access would make Codex mark the folder as trusted in the user's
         # settings, so the thread starts read-only and only the turn may get more.
-        config = account.codex.locked(folder, shell_tool=True)
+        config = account.client.locked(folder, shell_tool=True)
         if web:
             config["web_search"] = "live"
+        if effort:  # review/start has no place for it.
+            config["model_reasoning_effort"] = effort
         rules = f"{CODE_RULES}\n\n{WEB_RULES}" if web else CODE_RULES
         return account.runs.open(
             model=model,
@@ -540,7 +594,7 @@ class Toolbox:
 
     def start_live(self, account: Account, args: dict[str, Any], call: Call) -> Any:
         pool = args.get("_pool", [])
-        account.codex.require_plan(included_only=bool(pool))
+        account.client.require_plan(included_only=bool(pool))
         model = self._model(account, None)["model"]
         web = bool(args.get("web"))
         rules = LIVE_RULES
@@ -549,10 +603,10 @@ class Toolbox:
         behind = f"{ASK_RULES}\n\n{WEB_RULES}" if web else ASK_RULES
 
         def prepare(connection: Connection) -> str:
-            config = account.codex.locked()
+            config = account.client.locked()
             if web:
                 config["web_search"] = "live"
-            started = account.codex.start_thread(
+            started = account.client.start_thread(
                 connection,
                 model=model,
                 cwd=self.settings.empty_dir,
@@ -579,7 +633,7 @@ class Toolbox:
                 "shown_account": self._whose(account).get("account", ""),
                 "included_only": bool(pool),
             }
-            live = LiveCall(account.codex, prepare, about)
+            live = LiveCall(account.client, prepare, about)
             self._live = [*self._live[-9:], live]
         opened = args.get("open_browser", True) and open_in_browser(live.url)
         return {
@@ -625,17 +679,21 @@ class Toolbox:
     def usage(self, args: dict[str, Any], call: Call) -> Any:
         if "account" in args or not self.accounts.several():
             return self.on_account(self._usage)(args, call)
-        rows = []
-        for name in self.accounts.names():
+
+        def look(name: str) -> dict[str, Any]:
             try:
-                rows.append(self._usage(self.accounts.get(name), args, call))
+                return self._usage(self.accounts.get(name), args, call)
             except ToolError as exc:
-                rows.append({"account": name, "problem": str(exc)})
+                return {"account": name, "problem": str(exc)}
+
+        # Side by side, because every account has to start a Codex of its own first.
+        with ThreadPoolExecutor(max_workers=8) as side_by_side:
+            rows = list(side_by_side.map(look, self.accounts.names()))
         if not self.settings.account_order:
             best = _recommend_account(rows)
             return {
                 "accounts": rows,
-                "used_when_none_is_named": DEFAULT,
+                "used_when_none_is_named": self.accounts.unnamed(),
                 **({"recommended_account": best} if best else {}),
             }
         order = [a.name for a in self.accounts.pool(self.settings.account_order)]
@@ -648,7 +706,19 @@ class Toolbox:
         }
 
     def _usage(self, account: Account, args: dict[str, Any], call: Call) -> Any:
-        codex, who = account.codex, account.codex.account()
+        codex, who = account.client, account.client.account()
+        if isinstance(codex, Direct):
+            return {
+                "account": account.name,
+                **describe(who),
+                "signed_in": "without Codex",
+                "included_quota": "unknown",
+                "limits": f"OpenAI shows this app's use and the limits only at {USAGE_PAGE}. The "
+                "user can also set a weekly limit for this app there.",
+                "extra_credits": "Used after the limit only if the user allowed apps to use them "
+                "on that page. OpenAI has this off at first.",
+                "tokens_since_this_server_started": dict(codex.tokens),
+            }
         limits = codex.limits(fresh=True)
         main = limits.get("rateLimits") or {}
         facts: dict[str, Any] = {
@@ -808,11 +878,16 @@ class Toolbox:
             )
             return facts
         run.delivered = True
+        place = run.about.get("place") or {}
+        audit = _git_audit(place.get("work_dir") or "") if run.about.get("edits") else ""
+        unused = not audit and _drop_unused_worktree(place.get("worktree") or "")
         if not run.about["talking"]:
             account.runs.forget(run.talk)
         if run.status == "failed":
             half = f"\nWhat it said until then:\n{run.text[:HEAD_CHARS]}" if run.text else ""
             receipt = {"job_id": run.id, "account": account.name, "quota": run.quota}
+            if place.get("worktree") and not unused:
+                receipt["worktree"] = place["worktree"]
             raise ToolError(
                 f"ChatGPT did not finish this: {run.reason}{half}\n{json.dumps(receipt, ensure_ascii=False)}"
             )
@@ -827,12 +902,13 @@ class Toolbox:
             answer = _checked(answer, run.about["questions"])
         if run.about.get("edits"):
             facts["changed_files"] = run.changed
-            if run.about.get("worktree"):
-                facts["worktree"] = run.about["worktree"]
-            audit = _git_audit(run.about.get("work_dir") or "")
+            if place.get("worktree") and not unused:
+                facts["worktree"] = place["worktree"]
             if audit:
                 facts["diff_stat"] = audit
             facts["note"] = "Look at the Git diff before you rely on it; commands can change more."
+            if unused:
+                facts["note"] = "Nothing was changed, so the worktree was removed again."
         if len(answer) > INLINE_CHARS:
             facts["note"] = f"{len(answer)} characters; only the start is shown here."
             answer = answer[:HEAD_CHARS]
@@ -995,6 +1071,25 @@ def _create_worktree(folder: str, data_dir: str) -> str:
     return os.path.realpath(target)
 
 
+def _drop_unused_worktree(target: str) -> bool:
+    """Remove a worktree in which nothing was made, not even an ignored file or a commit."""
+    if not target or not os.path.isdir(target):
+        return False
+    looks = (
+        ["status", "--porcelain", "--ignored"],
+        ["rev-list", "-n", "1", "HEAD", "--not", "--branches", "--remotes", "--tags"],
+    )
+    try:
+        for look in looks:
+            found = subprocess.run(["git", "-C", target, *look], capture_output=True, timeout=10)
+            if found.returncode or found.stdout.strip():
+                return False
+        remove = ["git", "-C", target, "worktree", "remove", target]
+        return subprocess.run(remove, capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def _git_audit(folder: str) -> str:
     """Compact git status + diff stat after an edit task, catching shell-driven changes too."""
     if not folder or not os.path.isdir(folder):
@@ -1088,7 +1183,9 @@ def build(box: Toolbox) -> list[Tool]:
                     10,
                 ),
                 "images": _paths("Absolute paths of pictures (png, jpg, gif, webp).", 10),
-                "audio": _paths("Absolute paths of recordings (wav, mp3, m4a, webm, ogg).", 5),
+                "audio": _paths(
+                    "Absolute paths of recordings (wav, mp3, m4a, webm, ogg). Needs Codex.", 5
+                ),
                 "web": _flag("Let it search the web. Default false."),
                 "model": model,
                 "reasoning_effort": effort,
@@ -1112,7 +1209,7 @@ def build(box: Toolbox) -> list[Tool]:
             "Transcribe a recording",
             "Turn speech in a sound file into text with a ChatGPT model that can hear. USES THE "
             "PLAN'S LIMIT, not money. One file of up to 20 minutes and 50 MB. There are no "
-            "timestamps, and names or quiet words can be wrong.",
+            "timestamps, and names or quiet words can be wrong. Needs Codex.",
             {
                 "audio": _string("Absolute path of the file (wav, mp3, m4a, webm, ogg)."),
                 "language": _string("The language spoken, such as Korean. Default: it listens."),
@@ -1124,7 +1221,7 @@ def build(box: Toolbox) -> list[Tool]:
                 "save_to": SAVE_TO,
                 "wait_seconds": wait,
             },
-            box.on_account(box.transcribe, pooled=True),
+            box.on_account(box.transcribe, pooled=True, needs_codex="Transcription"),
             required=("audio",),
         ),
         Tool(
@@ -1174,7 +1271,7 @@ def build(box: Toolbox) -> list[Tool]:
             "Create pictures with ChatGPT's image model, or edit and combine the pictures you "
             "pass, and return the saved files' paths. The originals stay as they are. USES THE "
             "PLAN'S LIMIT 3 to 5 times faster than text, not money; the Free plan has no images. "
-            "Takes a minute or more.",
+            "Takes a minute or more. Needs Codex.",
             {
                 "prompt": _string(
                     "What the picture should show, or what to change, and its shape."
@@ -1189,7 +1286,7 @@ def build(box: Toolbox) -> list[Tool]:
                 "preview": preview,
                 "wait_seconds": wait,
             },
-            box.on_account(box.generate_image, pooled=True),
+            box.on_account(box.generate_image, pooled=True, needs_codex="Making images"),
             required=("prompt",),
         ),
         Tool(
@@ -1210,13 +1307,14 @@ def build(box: Toolbox) -> list[Tool]:
                 ),
                 "focus": _string("Optional risk areas, tradeoffs, or questions to focus the review on."),
                 "model": model,
+                "reasoning_effort": effort,
                 "account": account,
                 "account_order": order,
                 "service_tier": tier,
                 "save_to": SAVE_TO,
                 "wait_seconds": wait,
             },
-            box.on_account(box.review_code, pooled=True),
+            box.on_account(box.review_code, pooled=True, needs_codex="Code review"),
             required=("folder",),
         ),
         Tool(
@@ -1253,7 +1351,7 @@ def build(box: Toolbox) -> list[Tool]:
                 "save_to": SAVE_TO,
                 "wait_seconds": wait,
             },
-            box.on_account(box.code_task, pooled=True),
+            box.on_account(box.code_task, pooled=True, needs_codex="A code task"),
             required=("folder", "task"),
             destructive=True,
         ),
@@ -1263,7 +1361,7 @@ def build(box: Toolbox) -> list[Tool]:
             "Open a page on this computer where the user talks with ChatGPT by microphone and "
             "speaker. EXPERIMENTAL. USES THE PLAN'S LIMIT while it is on, about as much as $0.05 "
             "of Codex usage a minute. The user must press Start, so call it only when they ask "
-            "for a voice chat. You can't hear it, but you can read it afterwards.",
+            "for a voice chat. You can't hear it, but you can read it afterwards. Needs Codex.",
             {
                 "instructions": _string("What to talk about or how to behave, with the context."),
                 "web": _flag("Let it look things up on the web. Default false."),
@@ -1272,7 +1370,7 @@ def build(box: Toolbox) -> list[Tool]:
                 "account": account,
                 "account_order": order,
             },
-            box.on_account(box.start_live, pooled=True),
+            box.on_account(box.start_live, pooled=True, needs_codex="Live voice"),
         ),
         Tool(
             "chatgpt_live_status",
@@ -1322,13 +1420,22 @@ def build(box: Toolbox) -> list[Tool]:
         ),
         Tool(
             "chatgpt_add_account",
-            "Register another ChatGPT account",
-            "Register a further ChatGPT account of the user's own under a short name, only when "
-            "they ask for it. It opens OpenAI's sign-in page, where the user signs in and picks "
-            "the account; never ask for or type a password or code. Also signs a registered "
-            "account in again. USES NOTHING of the limit.",
+            "Sign in to ChatGPT or register another account",
+            "Sign in to a ChatGPT account of the user's own, only when they ask for it: the first "
+            "one on a computer without Codex, or a further one under a short name. It opens "
+            "OpenAI's sign-in page, where the user signs in and picks the account; never ask for "
+            "or type a password or code. Also signs a registered account in again. USES NOTHING "
+            "of the limit.",
             {
-                "name": _string("A short name the user will know it by, such as work or second."),
+                "name": _string(
+                    "A short name the user will know it by, such as work or second. Can be left "
+                    "out for a first account without Codex, which is then called main."
+                ),
+                "without_codex": _flag(
+                    "true signs in without the Codex CLI: enough for questions, web search and "
+                    "decisions. false signs in through Codex, which also has images, "
+                    "transcription, voice and code work. Default: through Codex if it is installed."
+                ),
                 "open_browser": _flag("Open the page in the user's browser. Default true."),
                 "wait_seconds": _whole(
                     "How long to wait for the user here. Call again to go on waiting. Default 300.",
@@ -1337,12 +1444,11 @@ def build(box: Toolbox) -> list[Tool]:
                 ),
             },
             box.add_account,
-            required=("name",),
         ),
         Tool(
             "chatgpt_remove_account",
             "Sign out and remove an account",
-            "Sign a registered account out on this computer and delete its Codex folder. The "
+            "Sign a registered account out on this computer and delete its sign-in here. The "
             "ChatGPT account itself and saved results stay. Only when the user asks for it. USES "
             "NOTHING of the limit.",
             {"name": _string("The account's registered name.")},
