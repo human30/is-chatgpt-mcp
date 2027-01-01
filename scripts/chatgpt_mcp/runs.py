@@ -265,8 +265,7 @@ def _why(error: Any) -> str:
 
 
 class Runs:
-    def __init__(self, client: Client):
-        self.client = client  # For every conversation that is opened without one of its own.
+    def __init__(self) -> None:
         self._runs: OrderedDict[str, Run] = OrderedDict()
         self._talks: OrderedDict[str, Conversation] = OrderedDict()
         self._starting = 0
@@ -274,8 +273,7 @@ class Runs:
 
     # -- conversations --
 
-    def open(self, client: Optional[Client] = None, **options: Any) -> Conversation:
-        client = client or self.client
+    def open(self, client: Client, **options: Any) -> Conversation:
         connection = client.connect()
         talk = Conversation(client, connection, client.start_thread(connection, **options))
         with self._lock:
@@ -323,11 +321,11 @@ class Runs:
         method: str,
         params: dict[str, Any],
         *,
+        client: Client,
         images: int = 0,
         included_only: bool = False,
         continued: Optional[Conversation] = None,
         keep: Callable[[Run], None] = lambda run: None,
-        client: Optional[Client] = None,
         **about: Any,
     ) -> Run:
         """Start one turn, or hand back the same request that is running or was never fetched."""
@@ -348,7 +346,6 @@ class Runs:
                 continued.busy = True
         measurement: Optional[Measurement] = None
         try:
-            client = continued.client if continued else client or self.client
             measurement = Measurement(client, included_only)
             talk = continued or open_talk()
         except Exception:

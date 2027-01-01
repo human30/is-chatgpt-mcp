@@ -1,9 +1,10 @@
-"""Asks ChatGPT without Codex: OpenAI's Responses API, paid by the ChatGPT plan.
+"""Asks ChatGPT the way OpenAI documents for other apps: its Responses API, paid by the plan.
 
-``sign_in.py`` has the permission for it. OpenAI lists what this way can't do at
+The user has to choose this way, because OpenAI lists what it can't do at
 https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations: no image
 making, sound, hosted code tools or stored conversations. So every request carries its whole
-conversation, and pictures and sound go the way of ``backend.py``.
+conversation. ``sign_in.py`` has the permission for it, and ``backend.py`` builds on this file for
+the way that can do the rest.
 
 ``Direct`` takes the place of ``codex.Codex`` and ``Line`` that of ``codex.Connection``. They
 speak the few messages of Codex's app server that ``runs.py`` needs, so a job is a job whichever
@@ -23,7 +24,7 @@ from typing import Any, Callable, Iterator, Optional
 from . import sign_in
 from .codex import RpcFailed, Settings
 from .mcp_stdio import ToolError
-from .sign_in import USAGE_PAGE, Keeper, Refused, Unreachable
+from .sign_in import USAGE_PAGE, Keeper, PlanKeeper, Refused, Unreachable
 
 API = "https://api.openai.com/v1"
 _ANSWERS_IN_S = 120  # Until the first line of an answer.
@@ -53,11 +54,12 @@ Watcher = Callable[[str, dict[str, Any]], None]
 
 
 class Direct:
-    """One account that signed in without Codex."""
+    """One account that signed in this way."""
 
-    keeps: type[Keeper] = Keeper
+    keeps: type[Keeper] = PlanKeeper
     answers, catalogue = "/responses", "/models"
     hears = False  # Whether recordings can be part of a question.
+    search: dict[str, Any] = {"type": "web_search"}
 
     def __init__(self, settings: Settings, name: str, folder: str):
         self.settings, self.name = settings, name
@@ -75,6 +77,9 @@ class Direct:
 
     def close(self) -> None:
         self._line.close()
+
+    def signed_in(self) -> bool:
+        return bool(self.keeper.read().get("refresh_token"))
 
     def account(self) -> dict[str, Any]:
         record = self.keeper.read()
@@ -141,6 +146,10 @@ class Direct:
 
     def identity(self, token: str) -> dict[str, str]:
         return {"Authorization": f"Bearer {token}"}
+
+    def conversation(self, rules: str, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        """What was said so far and the rules for it, as they go into a request."""
+        return {"instructions": rules, "input": messages}
 
     def as_said(self, words: str) -> Any:
         """An earlier answer, as it goes back into the next request."""
@@ -324,13 +333,12 @@ class Question(Turn):
         }
         self._body: dict[str, Any] = {
             "model": talk["model"],
-            "instructions": talk["instructions"],
-            "input": [*talk["history"], self._question],
+            **direct.conversation(talk["instructions"], [*talk["history"], self._question]),
             "store": False,
             "stream": True,
         }
         if talk["web"]:
-            self._body["tools"] = [{"type": "web_search"}]
+            self._body["tools"] = [direct.search]
         if params.get("effort"):
             self._body["reasoning"] = {"effort": params["effort"]}
         if params.get("outputSchema"):

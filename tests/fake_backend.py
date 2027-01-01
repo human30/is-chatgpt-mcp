@@ -26,6 +26,9 @@ MODELS = [
      "input_modalities": ["text", "image"]},
 ]  # fmt: skip
 PICTURE = {"prompt", "background", "model", "quality", "size"}
+# What Codex sends with a question, and with one that may search the web.
+QUESTION = {"model", "input", "store", "stream", "tools", "reasoning", "text", "service_tier"}
+WEB = {"type": "web_search", "external_web_access": True}
 
 
 def _jwt(claims):
@@ -37,8 +40,7 @@ def _jwt(claims):
 class FakeBackend:
     def __init__(self, openai):
         self.openai = openai
-        self.user = "approves"  # What the user does on the second page: or "refuses", "leaves".
-        self.signs_in_as = ""  # Somebody else than on the first page.
+        self.who, self.refuses = "a", False  # The user in front of the sign-in page.
         self.seen, self.sounds = [], []
         self.answers = []  # For /codex/responses, like those of FakeOpenAI.
         self.failures = []  # (path, status, body) for the next request to that path.
@@ -68,16 +70,14 @@ class FakeBackend:
         assert asked["client_id"] == CLIENT_ID and asked["response_type"] == "code"
         assert asked["originator"] == "is-chatgpt-mcp"  # Never Codex's own name.
         assert asked["scope"] == "openid profile email offline_access"
+        assert asked["prompt"] == "select_account"
         assert re.fullmatch(r"http://127\.0\.0\.1:\d+/auth/callback", asked["redirect_uri"])
-        if self.user == "leaves":
-            request.reply(200, {"page": "Sign in to Codex"})
-            return
         back = {"state": asked["state"]}
-        if self.user == "refuses":
+        if self.refuses:
             back.update(error="access_denied", error_description="The user said no.")
         else:
             back["code"] = code = secrets.token_hex(8)
-            self._codes[code] = {**asked, "who": self.signs_in_as or self.openai.browser}
+            self._codes[code] = {**asked, "who": self.who}
         request.reply(302, {}, Location=f"{asked['redirect_uri']}?{urlencode(back)}")
 
     def sign_in(self, request, raw):
@@ -198,5 +198,7 @@ class FakeBackend:
             kinds = ("output_text",) if item["role"] == "assistant" else (
                 "input_text", "input_image", "input_audio")  # fmt: skip
             assert item["type"] == "message" and {p["type"] for p in item["content"]} <= {*kinds}
-        assert body["store"] is False and body["stream"] is True and body["instructions"]
+        assert [item["role"] for item in body["input"]].index("developer") == 0  # The rules.
+        assert set(body) <= QUESTION and body.get("tools", [WEB]) == [WEB]
+        assert body["store"] is False and body["stream"] is True
         self.openai.stream(request, self.answers)

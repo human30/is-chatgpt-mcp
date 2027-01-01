@@ -224,13 +224,13 @@ class Toolbox:
 
     def _media_client(self, account: Account) -> Any:
         """Who makes pictures, hears and talks for this account."""
-        if not account.has_media():
+        if not account.complete():
             raise ToolError(
-                f"Nothing was started. The account {account.name} is signed in for questions, and "
-                f"{WHAT} need one more page of OpenAI's. chatgpt_add_account with the name "
-                f"{account.name} opens it."
+                f"Nothing was started. The account {account.name} is signed in only for questions, "
+                f"and {WHAT} need another sign-in. chatgpt_add_account with the name "
+                f"{account.name} opens the page for it."
             )
-        return account.media
+        return account.usual
 
     def _account(self, args: dict[str, Any]) -> Account:
         talk_id = args.get("conversation")
@@ -252,8 +252,9 @@ class Toolbox:
     def add_account(self, args: dict[str, Any], call: Call) -> Any:
         opens = args.get("open_browser", True)
         show = open_in_browser if opens else (lambda page: False)
-        seconds, way = args.get("wait_seconds", 300), args.get("without_codex")
-        return self.accounts.add(args.get("name") or "", show, seconds, call, way)
+        ways = (args.get("without_codex"), args.get("official"))
+        seconds = args.get("wait_seconds", 300)
+        return self.accounts.add(args.get("name") or "", show, seconds, call, *ways)
 
     def remove_account(self, args: dict[str, Any], call: Call) -> Any:
         account = self.accounts.get(_required_text(args, "name"))
@@ -267,13 +268,13 @@ class Toolbox:
     @staticmethod
     def _model(
         account: Account,
+        client: Any,
         asked: Any,
         needs: tuple[str, ...] = (),
         prefer: str = "",
-        client: Any = None,
     ) -> dict[str, Any]:
         """A model of the plan that takes everything in ``needs``, checked before the turn."""
-        models = account.models(client=client)
+        models = account.models(client)
         able = [m for m in models if all(_takes(m, kind) for kind in needs)]
         if asked:
             chosen = next((m for m in models if asked in (m["model"], m.get("id"))), None)
@@ -300,11 +301,8 @@ class Toolbox:
             asked = next((e for e in ("low", "minimal", "none") if e in known), None)
         return {"effort": str(asked)} if asked else {}
 
-    def _sealed(
-        self, account: Account, model: str, rules: str, client: Any = None
-    ) -> Conversation:
+    def _sealed(self, account: Account, client: Any, model: str, rules: str) -> Conversation:
         """A conversation in which the model has no tools at all."""
-        client = client or account.client
         return account.runs.open(
             client,
             model=model,
@@ -321,14 +319,13 @@ class Toolbox:
     def _locked(
         self,
         account: Account,
+        client: Any,
         model: str,
         rules: str,
         web: bool = False,
-        client: Any = None,
         **features: bool,
     ) -> Conversation:
         """A conversation with one built-in tool, and no files, commands or user servers."""
-        client = client or account.client
         config = client.locked(**features)
         if web:
             config["web_search"] = "live"
@@ -378,7 +375,7 @@ class Toolbox:
                 )
             client = talk.client
         asked = talk.model if talk else args.get("model")
-        model = self._model(account, asked, needs, client=client)
+        model = self._model(account, client, asked, needs)
         turn: dict[str, Any] = {"input": [{"type": "text", "text": prompt}, *media]}
         turn.update(self._effort(model, args.get("reasoning_effort")))
         if args.get("json_schema") is not None:
@@ -392,10 +389,8 @@ class Toolbox:
             rules.append(f"Instructions for the answer:\n{args['system']}")
 
         def open_talk() -> Conversation:
-            order = (account, model["model"], "\n\n".join(rules))
-            if args.get("web"):
-                return self._locked(*order, web=True, client=client)
-            return self._sealed(*order, client=client)
+            order = (account, client, model["model"], "\n\n".join(rules))
+            return self._locked(*order, web=True) if args.get("web") else self._sealed(*order)
 
         ext = "json" if args.get("json_schema") else "md"
         return self._go(
@@ -433,7 +428,7 @@ class Toolbox:
                 ext="txt",
                 client=client,
             )
-        model = self._model(account, args.get("model"), ("audio",), client=client)
+        model = self._model(account, client, args.get("model"), ("audio",))
         wishes = ["Transcribe this recording."]
         if args.get("language"):
             wishes.append(f"The language spoken is {str(args['language'])[:60]}.")
@@ -454,7 +449,7 @@ class Toolbox:
             "transcribe",
             args,
             [raw],
-            lambda: self._sealed(account, model["model"], TRANSCRIBE_RULES, client),
+            lambda: self._sealed(account, client, model["model"], TRANSCRIBE_RULES),
             turn,
             call,
             model=model,
@@ -465,7 +460,8 @@ class Toolbox:
     def decide(self, account: Account, args: dict[str, Any], call: Call) -> Any:
         material = _required_text(args, "input")
         questions, schema = _questions(args["questions"])
-        model = self._model(account, args.get("model"), prefer=QUICK_MODEL)
+        client = account.client
+        model = self._model(account, client, args.get("model"), prefer=QUICK_MODEL)
         order = f"The text:\n-----\n{material}\n-----\n\nThe questions:\n{questions}"
         turn = {
             "input": [{"type": "text", "text": order}],
@@ -477,11 +473,12 @@ class Toolbox:
             "decide",
             args,
             [],
-            lambda: self._sealed(account, model["model"], DECIDE_RULES),
+            lambda: self._sealed(account, client, model["model"], DECIDE_RULES),
             turn,
             call,
             model=model,
             ext="json",
+            client=client,
             questions=args["questions"],
         )
 
@@ -508,7 +505,7 @@ class Toolbox:
                 client=client,
             )
         needs = ("image",) if references else ()
-        model = self._model(account, None, needs, prefer=QUICK_MODEL)
+        model = self._model(account, client, None, needs, prefer=QUICK_MODEL)
         about = ""
         if references:
             about = (
@@ -529,12 +526,15 @@ class Toolbox:
             "image",
             args,
             raws,
-            lambda: self._locked(account, model["model"], rules, image_generation=True),
+            lambda: self._locked(
+                account, client, model["model"], rules, image_generation=True
+            ),
             turn,
             call,
             model=model,
             images=count,
             ext="png",
+            client=client,
         )
 
     # -- code --------------------------------------------------------------------------
@@ -568,7 +568,7 @@ class Toolbox:
             if focus:
                 parts.append(f"Specific focus:\n{focus}")
             target = {"type": "custom", "instructions": "\n\n".join(parts)}
-        model = self._model(account, args.get("model"))
+        model = self._model(account, account.usual, args.get("model"))
         effort = self._effort(model, args.get("reasoning_effort"))
         return self._go(
             account,
@@ -582,6 +582,7 @@ class Toolbox:
             call,
             model=model,
             method="review/start",
+            client=account.usual,
         )
 
     def code_task(self, account: Account, args: dict[str, Any], call: Call) -> Any:
@@ -593,7 +594,7 @@ class Toolbox:
         net = bool(args.get("network"))
         web = bool(args.get("web"))
         folder = _project(_required_text(args, "folder"), in_git=edit)
-        model = self._model(account, args.get("model"))
+        model = self._model(account, account.usual, args.get("model"))
         place = {"work_dir": folder, "worktree": ""}
         policy: dict[str, Any] = {"type": "readOnly", "networkAccess": net}
         if edit:
@@ -626,6 +627,7 @@ class Toolbox:
             turn,
             call,
             model=model,
+            client=account.usual,
             edits=edit,
             place=place,
         )
@@ -641,13 +643,14 @@ class Toolbox:
     ) -> Conversation:
         # Starting with write access would make Codex mark the folder as trusted in the user's
         # settings, so the thread starts read-only and only the turn may get more.
-        config = account.client.locked(folder, shell_tool=True)
+        config = account.usual.locked(folder, shell_tool=True)
         if web:
             config["web_search"] = "live"
         if effort:  # review/start has no place for it.
             config["model_reasoning_effort"] = effort
         rules = f"{CODE_RULES}\n\n{WEB_RULES}" if web else CODE_RULES
         return account.runs.open(
+            account.usual,
             model=model,
             cwd=folder,
             sandbox="read-only",
@@ -661,9 +664,9 @@ class Toolbox:
 
     def start_live(self, account: Account, args: dict[str, Any], call: Call) -> Any:
         pool = args.get("_pool", [])
-        client = self._media_client(account)
+        client, thinker = self._media_client(account), account.client
         client.require_plan(included_only=bool(pool))
-        model = self._model(account, None)["model"]
+        model = self._model(account, thinker, None)["model"]
         web = bool(args.get("web"))
         rules = LIVE_RULES
         if args.get("instructions"):
@@ -671,13 +674,13 @@ class Toolbox:
         behind = f"{ASK_RULES}\n\n{WEB_RULES}" if web else ASK_RULES
 
         # Behind the voice is an ordinary conversation, in which it can have things looked up.
-        mind = account.client.connect() if isinstance(client, Backend) else None
+        mind = thinker.connect() if isinstance(thinker, Direct) else None
 
         def prepare(connection: Connection) -> str:
-            config = account.client.locked()
+            config = thinker.locked()
             if web:
                 config["web_search"] = "live"
-            started = account.client.start_thread(
+            started = thinker.start_thread(
                 mind or connection,
                 model=model,
                 cwd=self.settings.empty_dir,
@@ -778,9 +781,9 @@ class Toolbox:
         }
 
     def _usage(self, account: Account, args: dict[str, Any], call: Call) -> Any:
-        codex, who = account.client, account.client.account()
+        codex, who = account.usual, account.client.account()
         if isinstance(codex, Direct):
-            return self._usage_without_codex(account, codex, who)
+            return self._usage_without_codex(account, who)
         limits = codex.limits(fresh=True)
         named = {"account": account.name, **describe(who)} if self.accounts.several() else {}
         facts = {**named, **self._limits(limits, who)}
@@ -794,19 +797,17 @@ class Toolbox:
         facts["codex_version"] = codex.version
         return facts
 
-    def _usage_without_codex(
-        self, account: Account, direct: Direct, who: dict[str, Any]
-    ) -> dict[str, Any]:
+    def _usage_without_codex(self, account: Account, who: dict[str, Any]) -> dict[str, Any]:
         facts: dict[str, Any] = {
             "account": account.name,
             **describe(who),
             "signed_in": "without Codex",
         }
         trouble = ""
-        if account.has_media():
+        if account.complete():
             try:
-                limits = account.media.limits(fresh=True)
-                facts.update(self._limits(limits, account.media.account()))
+                limits = account.usual.limits(fresh=True)
+                facts.update(self._limits(limits, account.usual.account()))
             except ToolError as exc:
                 trouble = f"The numbers could not be read: {exc} "
         else:
@@ -814,14 +815,15 @@ class Toolbox:
         if "limits" not in facts:
             facts["included_quota"] = "unknown"
             facts["limits"] = f"{trouble}{USAGE_PAGE} shows them to the user."
-        facts["questions"] = (
-            f"The user can set a weekly limit for them at {USAGE_PAGE}. After the plan's limit "
-            "they use extra credits only if the user allowed that there. OpenAI has this off at "
-            "first."
-        )
+        if account.client is not account.usual:
+            facts["questions"] = (
+                "They go through OpenAI's documented sign-in. The user can set a weekly limit for "
+                f"them at {USAGE_PAGE}. After the plan's limit they use extra credits only if the "
+                "user allowed that there. OpenAI has this off at first."
+            )
+        both = [c for c in (account.usual, account.documented) if isinstance(c, Direct)]
         facts["tokens_since_this_server_started"] = {
-            name: direct.tokens[name] + getattr(account.media, "tokens", {}).get(name, 0)
-            for name in direct.tokens
+            name: sum(client.tokens[name] for client in both) for name in ("input", "output")
         }
         return facts
 
@@ -857,10 +859,10 @@ class Toolbox:
 
     def list_models(self, account: Account, args: dict[str, Any], call: Call) -> Any:
         rows, hearing = [], set()
-        models = account.models(fresh=True)
-        if account.direct and account.has_media():
+        models = account.models(account.client, fresh=True)
+        if account.client is not account.usual and account.complete():
             try:
-                found = account.models(fresh=True, client=account.media)
+                found = account.models(account.usual, fresh=True)
                 hearing = {m["model"] for m in found if _takes(m, "audio")}
             except ToolError:
                 pass  # Questions have a list of their own.
@@ -916,6 +918,7 @@ class Toolbox:
         call: Call,
         *,
         model: dict[str, Any],
+        client: Any,
         method: str = "turn/start",
         ext: str = "md",
         images: int = 0,
@@ -945,6 +948,7 @@ class Toolbox:
                     open_talk,
                     method,
                     params,
+                    client=client,
                     images=images,
                     keep=self._keep,
                     plan=plan,
@@ -1541,6 +1545,12 @@ def build(box: Toolbox) -> list[Tool]:
                     "true signs in without the Codex CLI: enough for everything but code work. "
                     "false signs in through Codex, which has that too. Default: through Codex if "
                     "it is installed."
+                ),
+                "official": _flag(
+                    "Only when the user asks for OpenAI's official (documented) sign-in for other "
+                    "apps: true opens that one. It doesn't need Codex and is enough for questions, "
+                    "web search and decisions. An account can have it next to the usual sign-in, "
+                    "and then questions go through it. Default false."
                 ),
                 "open_browser": _flag("Open the page in the user's browser. Default true."),
                 "wait_seconds": _whole(

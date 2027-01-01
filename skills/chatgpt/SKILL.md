@@ -15,12 +15,12 @@ of the ChatGPT plan, not money and never an API key.
   `chatgpt_review_code` and `chatgpt_code_task`, which need Codex and say so.
 - If nothing is set up yet, tell the user about both in a sentence or two and let them choose. To
   sign in without Codex, call `chatgpt_add_account` (no name needed for the first account) and tell
-  them to sign in on OpenAI's page and allow the use of their plan. They type the password there,
-  never in the chat. If the answer says it is still waiting, call it again.
-- Two pages can follow each other, so say so beforehand: the first is for questions, and the
-  second, which calls itself Codex, is for images, transcription and live voice. The user may close
-  the second one; then only questions and decisions work. `not_yet` in the answer says what is
-  missing and why, and the same call with the same name opens only the missing page.
+  them to sign in on OpenAI's page. They type the password there, never in the chat. If the answer
+  says it is still waiting, call it again.
+- That page calls itself Codex, so say so beforehand.
+- If the user asks for OpenAI's official or documented sign-in (공식 로그인), pass `official: true`.
+  It is enough for questions, web search and decisions, and its page asks the user to allow the use
+  of their plan. An account can have both sign-ins: call the tool again with the same name.
 - Afterwards, pass on what `next` says: this now uses their plan, and ChatGPT's settings page shows
   how much.
 

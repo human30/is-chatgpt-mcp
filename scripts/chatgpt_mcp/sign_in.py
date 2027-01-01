@@ -6,8 +6,9 @@ the use of their plan on OpenAI's page, so no password ever comes here. What doe
 tokens. They stay in files that only the user can read, they go to OpenAI and nowhere else, and
 nothing in this file prints, logs or returns one to an agent.
 
-``Keeper`` holds one sign-in of one account, and ``BrowserSignIn`` walks the user through one or
-more of them in a single visit. ``backend.py`` adds the second one.
+``Keeper`` holds one sign-in of one account, and ``BrowserSignIn`` gets a new one. Both know only
+what all such sign-ins share. ``PlanKeeper`` and ``PlanSignIn`` are the documented one, and
+``backend.py`` has the one that Codex uses.
 """
 
 from __future__ import annotations
@@ -290,21 +291,20 @@ def _try_lock(handle: Any, on: bool) -> bool:
 class Keeper:
     """One sign-in of one account on disk, and the only way to its access token."""
 
-    file, lock = FILE, ".lock"
+    file = lock = ""
 
     def __init__(self, folder: str, name: str):
         self.name, self.path = name, os.path.join(folder, self.file)
         self._lock_path = os.path.join(folder, self.lock)
 
-    # -- what differs between the two kinds --
+    # -- what differs between the kinds --
 
     def exchange(self, form: dict[str, str]) -> dict[str, Any]:
         """Trade a code or a refresh token for new tokens."""
-        return _post(f"{ISSUER}/api/accounts/oauth/token", {**form, "resource": RESOURCE})
+        raise NotImplementedError
 
     def revoke(self, form: dict[str, str]) -> None:
-        with send(_place("revocation_endpoint"), data=urlencode(form).encode(), timeout=10):
-            pass
+        raise NotImplementedError
 
     # -- the file --
 
@@ -409,6 +409,23 @@ class Keeper:
         return False
 
 
+class PlanKeeper(Keeper):
+    file, lock = FILE, ".lock"
+
+    def exchange(self, form: dict[str, str]) -> dict[str, Any]:
+        return _post(f"{ISSUER}/api/accounts/oauth/token", {**form, "resource": RESOURCE})
+
+    def revoke(self, form: dict[str, str]) -> None:
+        with send(_place("revocation_endpoint"), data=urlencode(form).encode(), timeout=10):
+            pass
+
+    def over(self) -> SignedOut:
+        return SignedOut(
+            f"The account {self.name} is not signed in any more. chatgpt_add_account with the "
+            "same name and official=true opens OpenAI's sign-in page again."
+        )
+
+
 def _left(record: dict[str, Any]) -> float:
     ends = record.get("expires_at")
     return ends - time.time() if isinstance(ends, (int, float)) else 0.0
@@ -438,6 +455,10 @@ def tokens_in(answer: dict[str, Any], old_refresh: str = "") -> dict[str, Any]:
 
 # --- signing in --------------------------------------------------------------------------
 
+ANOTHER = (
+    "That was another ChatGPT account than the one registered under this name. Choose the same "
+    "account, or register the other one under a new name."
+)
 _NO_PORT = (
     "The ports 1455 and 1457 on this computer are both in use, probably by another sign-in that is "
     "still open. Finish or close that one and try again."
@@ -449,39 +470,47 @@ class _Listener(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"  # There it would let two programs share the port.
 
 
-class Step:
-    """One sign-in on OpenAI's page, and what becomes of its answer."""
+class BrowserSignIn:
+    """One attempt: an address on this computer waits for what OpenAI's page sends back."""
 
-    what = ""  # What it is for, in the words of a message.
     any_port = True
 
-    def __init__(self, keeper: Keeper):
+    def __init__(self, keeper: Keeper, email: str = ""):
         self.keeper = keeper
-        self.state = secrets.token_hex(32)
-        self.proof = secrets.token_urlsafe(64)
-        self.back_to = self.page = ""
-
-    def prepare(self, port: int) -> None:
-        self.back_to = f"http://127.0.0.1:{port}/auth/callback"
-        digest = hashlib.sha256(self.proof.encode()).digest()
+        self._email = email  # Whose account this has to be, if that is known already.
+        self._state, self._proof = secrets.token_hex(32), secrets.token_urlsafe(64)
+        self._outcome: Optional[dict[str, Any]] = None
+        self._one = threading.Lock()
+        self._server = self._listen()
+        port = self._server.server_address[1]
+        self.hosts = (f"127.0.0.1:{port}", f"localhost:{port}")
+        self._back_to = f"http://127.0.0.1:{port}/auth/callback"
+        digest = hashlib.sha256(self._proof.encode()).digest()
         self.page = self.address({
             "response_type": "code",
-            "redirect_uri": self.back_to,
-            "state": self.state,
+            "redirect_uri": self._back_to,
+            "state": self._state,
             "code_challenge_method": "S256",
             "code_challenge": base64.urlsafe_b64encode(digest).rstrip(b"=").decode(),
         })  # fmt: skip
+        threading.Thread(target=self._server.serve_forever, args=(0.05,), daemon=True).start()
+        self._later(_PAGE_FOR_S, self._expire)
+
+    def _listen(self) -> _Listener:
+        for port in (*_PORTS, 0) if self.any_port else _PORTS:
+            try:
+                return _Listener(("127.0.0.1", port), _handler(self))
+            except OSError:
+                pass
+        raise ToolError(_NO_PORT)
+
+    # -- what differs between the kinds --
 
     def address(self, asked: dict[str, str]) -> str:
         raise NotImplementedError
 
-    def finish(self, given: dict[str, str]) -> None:
-        """Get the tokens for what the page sent back, and save them."""
-        if given.get("error"):
-            raise ToolError(given.get("error_description") or given["error"])
-        self.keeper.save(self.record(given))
-
     def record(self, given: dict[str, str]) -> dict[str, Any]:
+        """Get the tokens for what the page sent back, as they will be kept."""
         raise NotImplementedError
 
     def trade(self, client_id: str, code: str) -> dict[str, Any]:
@@ -489,19 +518,71 @@ class Step:
             "grant_type": "authorization_code",
             "client_id": client_id,
             "code": code,
-            "code_verifier": self.proof,
-            "redirect_uri": self.back_to,
+            "code_verifier": self._proof,
+            "redirect_uri": self._back_to,
         })  # fmt: skip
 
+    def same(self, email: str) -> None:
+        if self._email and email and email.lower() != self._email.lower():
+            raise ToolError(ANOTHER)
 
-class PlanStep(Step):
+    # -- the attempt --
+
+    def ended(self) -> Optional[dict[str, Any]]:
+        return self._outcome
+
+    @staticmethod
+    def _later(seconds: float, what: Any) -> None:
+        timer = threading.Timer(seconds, what)
+        timer.daemon = True
+        timer.start()
+
+    def _expire(self) -> None:
+        with self._one:
+            if self._outcome is None:
+                self._outcome = {"error": "Nobody finished the page within 30 minutes."}
+        self.cancel()
+
+    def cancel(self) -> None:
+        """Close the address. Once closed, doing it again is harmless."""
+        self._server.shutdown()
+        self._server.server_close()
+
+    def receive(self, query: dict[str, list[str]]) -> dict[str, Any]:
+        """Finish with what the browser brought back. Strangers change nothing."""
+        given = {name: values[0] for name, values in query.items()}
+        if not hmac.compare_digest(given.get("state", "").encode(), self._state.encode()):
+            return {"error": "This page belongs to another sign-in."}
+        if given.get("iss", ISSUER) != ISSUER:
+            return {"error": "This page belongs to another sign-in."}
+        with self._one:  # A reloaded page waits here and then sees how it ended.
+            if self._outcome is None:
+                self._outcome = self._finish(given)
+                self._later(10, self.cancel)  # Long enough for a reloaded page.
+            return self._outcome
+
+    def _finish(self, given: dict[str, str]) -> dict[str, Any]:
+        try:
+            if given.get("error"):
+                raise ToolError(given.get("error_description") or given["error"])
+            self.keeper.save(self.record(given))
+        except ToolError as exc:
+            return {"error": str(exc)}
+        except Refused as exc:
+            return {"error": f"{exc.said or 'no reason given'} ({exc})"}
+        except Unreachable as exc:
+            return {"error": f"OpenAI could not be reached: {exc}"}
+        except OSError as exc:
+            return {"error": f"The sign-in could not be saved: {exc.strerror}"}
+        return {"success": True}
+
+
+class PlanSignIn(BrowserSignIn):
     """Sign in with ChatGPT, with the use of the plan."""
 
-    what = "questions"
-
-    def __init__(self, keeper: Keeper, host_id: str):
-        super().__init__(keeper)
+    def __init__(self, keeper: PlanKeeper, host_id: str, email: str = ""):
         self._host_id, self._known, self._nonce = host_id, keeper.read(), secrets.token_hex(32)
+        super().__init__(keeper, email)
 
     def address(self, asked: dict[str, str]) -> str:
         asked = {
@@ -529,10 +610,8 @@ class PlanStep(Step):
         try:
             who = verified(str(answer.get("id_token") or ""), client_id, self._nonce)
             if self._known.get("subject") not in (None, who["sub"]):
-                raise ToolError(
-                    "That was another ChatGPT account than the one registered under this name. "
-                    "Choose the same account, or register the other one under a new name."
-                )
+                raise ToolError(ANOTHER)
+            self.same(str(who.get("email") or ""))
             if PLAN_USE not in tokens.get("scopes", ()):
                 raise ToolError(
                     "The use of the ChatGPT plan was not allowed on OpenAI's page, so there is "
@@ -551,126 +630,20 @@ class PlanStep(Step):
         }
 
 
-class BrowserSignIn:
-    """One visit to OpenAI's page: an address on this computer waits for what it sends back.
-
-    After one step the browser is sent on to the next. What a finished step brought is kept, even
-    when a later one fails.
-    """
-
-    def __init__(self, steps: list[Step]):
-        self._steps, self._at = steps, 0
-        self._outcome: Optional[dict[str, Any]] = None
-        self._one = threading.Lock()
-        self._server, self._usual = self._listen()
-        self._port = self._server.server_address[1]
-        self.hosts = (f"127.0.0.1:{self._port}", f"localhost:{self._port}")
-        if not self._usual and not steps[0].any_port:
-            self._server.server_close()
-            raise ToolError(_NO_PORT)
-        steps[0].prepare(self._port)
-        threading.Thread(target=self._server.serve_forever, args=(0.05,), daemon=True).start()
-        self._later(_PAGE_FOR_S, self._expire)
-
-    def _listen(self) -> tuple[_Listener, bool]:
-        for port in _PORTS:
-            try:
-                return _Listener(("127.0.0.1", port), _handler(self)), True
-            except OSError:
-                pass
-        return _Listener(("127.0.0.1", 0), _handler(self)), False
-
-    @property
-    def page(self) -> str:
-        return self._steps[min(self._at, len(self._steps) - 1)].page
-
-    @property
-    def saved(self) -> bool:
-        """Whether something came of it that has to stay."""
-        return self._at > 0
-
-    def ended(self) -> Optional[dict[str, Any]]:
-        return self._outcome
-
-    @staticmethod
-    def _later(seconds: float, what: Any) -> None:
-        timer = threading.Timer(seconds, what)
-        timer.daemon = True
-        timer.start()
-
-    def _expire(self) -> None:
-        with self._one:
-            if self._outcome is None:
-                self._fail("Nobody finished the page within 30 minutes.")
-        self.cancel()
-
-    def cancel(self) -> None:
-        """Close the address. Once closed, doing it again is harmless."""
-        self._server.shutdown()
-        self._server.server_close()
-
-    def _fail(self, why: str) -> None:
-        if self.saved:
-            left = self._steps[self._at]
-            self._outcome = {"success": True, "missing": left.what, "error": why}
-        else:
-            self._outcome = {"error": why}
-
-    def receive(self, query: dict[str, list[str]]) -> dict[str, Any]:
-        """Go on with what the browser brought back. Strangers change nothing."""
-        given = {name: values[0] for name, values in query.items()}
-        state = given.get("state", "").encode()
-        step = next(
-            (s for s in self._steps if hmac.compare_digest(state, s.state.encode())), None
-        )
-        if step is None or given.get("iss", ISSUER) != ISSUER:
-            return {"error": "This page belongs to another sign-in."}
-        with self._one:  # A reloaded page waits here and then sees how it went.
-            if self._outcome is None and step is self._steps[self._at]:
-                self._take(step, given)
-                if self._outcome is not None:
-                    self._later(10, self.cancel)  # Long enough for a reloaded page.
-            return self._outcome or {"go_on": self.page}
-
-    def _take(self, step: Step, given: dict[str, str]) -> None:
-        try:
-            step.finish(given)
-        except ToolError as exc:
-            self._fail(str(exc))
-        except Refused as exc:
-            self._fail(f"{exc.said or 'no reason given'} ({exc})")
-        except Unreachable as exc:
-            self._fail(f"OpenAI could not be reached: {exc}")
-        except OSError as exc:
-            self._fail(f"The sign-in could not be saved: {exc.strerror}")
-        else:
-            self._at += 1
-            if self._at == len(self._steps):
-                self._outcome = {"success": True}
-            elif not (self._usual or self._steps[self._at].any_port):
-                self._fail(_NO_PORT)
-            else:
-                self._steps[self._at].prepare(self._port)
-
-
 _WORDS = {
     "en": {
         "done": "You're using your ChatGPT plan",
-        "more": f"What you ask, draw and say through {APP} uses your plan's limits. ChatGPT's "
-        "settings show how much. You can close this window.",
+        "more": f"What you do through {APP} uses your plan's limits. ChatGPT's settings show how "
+        "much. You can close this window.",
         "link": "See usage",
-        "partly": "Questions work, images and voice don't yet",
-        "missing": "The second part of the sign-in didn't work:",
         "failed": "The sign-in didn't work",
         "again": "Go back to your assistant and try again.",
     },
     "ko": {
         "done": "이제 ChatGPT 구독을 써요",
-        "more": f"{APP}에서 하는 질문, 이미지, 음성은 모두 내 구독 한도를 써요. 얼마나 썼는지는 "
-        "ChatGPT 설정에서 볼 수 있어요. 이 창은 닫아도 돼요.",
+        "more": f"{APP}로 하는 일은 내 구독 한도를 써요. 얼마나 썼는지는 ChatGPT 설정에서 볼 수 "
+        "있어요. 이 창은 닫아도 돼요.",
         "link": "사용량 보기",
-        "partly": "질문은 되고, 이미지와 음성은 아직 안 돼요",
-        "missing": "로그인 두 번째 단계를 마치지 못했어요:",
         "failed": "로그인하지 못했어요",
         "again": "에이전트로 돌아가서 다시 시도해 주세요.",
     },
@@ -686,16 +659,12 @@ word-break: keep-all }} h1 {{ font-size: 1.25rem }}</style>
 def _result_page(outcome: dict[str, Any], languages: str) -> bytes:
     lang = "ko" if languages.strip().lower().startswith("ko") else "en"
     words = _WORDS[lang]
-    why = html.escape(str(outcome.get("error")))
-    if outcome.get("missing"):
-        title = words["partly"]
-        rest = f"<p>{words['missing']} {why}</p><p>{words['again']}</p>"
-    elif outcome.get("success"):
+    if outcome.get("success"):
         title, rest = words["done"], f"<p>{words['more']}</p>"
         rest += f'<p><a href="{USAGE_PAGE}">{words["link"]}</a></p>'
     else:
         title = words["failed"]
-        rest = f"<p>{why}</p><p>{words['again']}</p>"
+        rest = f"<p>{html.escape(str(outcome.get('error')))}</p><p>{words['again']}</p>"
     return _PAGE.format(lang=lang, title=title, rest=rest).encode()
 
 
@@ -712,16 +681,11 @@ def _handler(attempt: BrowserSignIn) -> type[BaseHTTPRequestHandler]:
                 self._reply(404, b"Not found", "text/plain")
                 return
             outcome = attempt.receive(parse_qs(asked.query))
-            if outcome.get("go_on"):
-                self._reply(303, b"", "text/plain", Location=outcome["go_on"])
-                return
             page = _result_page(outcome, self.headers.get("Accept-Language") or "")
             self._reply(200 if outcome.get("success") else 400, page, "text/html; charset=utf-8")
 
-        def _reply(self, code: int, body: bytes, kind: str, **more: str) -> None:
+        def _reply(self, code: int, body: bytes, kind: str) -> None:
             self.send_response(code)
-            for name, value in more.items():
-                self.send_header(name, value)
             self.send_header("Content-Type", kind)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")

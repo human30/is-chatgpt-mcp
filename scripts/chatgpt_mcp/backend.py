@@ -1,12 +1,13 @@
-"""Pictures, recordings and live voice without Codex: the servers that Codex itself talks to.
+"""ChatGPT without the Codex CLI, through the servers that Codex itself talks to.
 
-OpenAI documents none of this. What is sent here follows the public source of the Codex CLI
-(https://github.com/openai/codex), and the README says what that means for the user. It is kept
-in this one file, so that questions, which go the documented way of ``direct.py``, work on their
-own if OpenAI ever closes it.
+One sign-in is enough here for questions, pictures, recordings, live voice and the limits. OpenAI
+documents none of this. What is sent follows the public source of the Codex CLI
+(https://github.com/openai/codex), and the README says what that means for the user. All of it is
+in this one file: if OpenAI ever closes this way, ``direct.py`` still asks questions the documented
+one, with a sign-in of its own.
 
-It needs a sign-in of its own, the one Codex uses. That one is made here, in the browser, and never
-taken from a Codex on this computer. Every request says who is asking: is-chatgpt-mcp.
+The sign-in is of the kind that Codex uses. It is made here, in the browser, and never taken from a
+Codex on this computer. Every request says who is asking: is-chatgpt-mcp.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from . import sign_in
 from .codex import Settings, check_plan
 from .direct import Direct, Line, Question, Turn
 from .mcp_stdio import ToolError
-from .sign_in import APP, Keeper, Refused, Step, claims_in, tokens_in
+from .sign_in import APP, BrowserSignIn, Keeper, Refused, claims_in, tokens_in
 
 SITE = "https://chatgpt.com/backend-api"
 CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"  # Codex's public one; this sign-in knows no other.
@@ -55,12 +56,6 @@ Watcher = Callable[[str, dict[str, Any]], None]
 class BackendKeeper(Keeper):
     file, lock = FILE, ".codex-lock"
 
-    def over(self) -> sign_in.SignedOut:
-        return sign_in.SignedOut(
-            f"The account {self.name} is not signed in for {WHAT}. chatgpt_add_account with the "
-            "same name opens OpenAI's sign-in page for it. Questions work without that."
-        )
-
     def exchange(self, form: dict[str, str]) -> dict[str, Any]:
         if form["grant_type"] == "refresh_token":
             raw, kind = json.dumps(form), "application/json"
@@ -78,15 +73,10 @@ class BackendKeeper(Keeper):
             pass
 
 
-class BackendStep(Step):
+class BackendSignIn(BrowserSignIn):
     """The sign-in that Codex has too. OpenAI's page calls it Codex."""
 
-    what, any_port = WHAT, False
-
-    def __init__(self, keeper: BackendKeeper, email: Callable[[], str], alone: bool):
-        super().__init__(keeper)
-        self._email = email  # Known only once the step before this one is done.
-        self._alone = alone
+    any_port = False  # OpenAI knows only these two for it.
 
     def address(self, asked: dict[str, str]) -> str:
         asked = {
@@ -96,11 +86,9 @@ class BackendStep(Step):
             "id_token_add_organizations": "true",
             "codex_cli_simplified_flow": "true",
             "originator": APP,
+            # Without this the page goes on with whoever is signed in to the browser.
+            "prompt": "select_account",
         }
-        if self._alone:
-            # Without this the page goes on with whoever is signed in to the browser. After the
-            # first step that is the right account.
-            asked["prompt"] = "select_account"
         return f"{sign_in.ISSUER}/oauth/authorize?{urlencode(asked)}"
 
     def record(self, given: dict[str, str]) -> dict[str, Any]:
@@ -111,14 +99,10 @@ class BackendStep(Step):
         # This token came straight from OpenAI over TLS, which vouches for it as a signature would
         # (OpenID Connect Core, 3.1.3.7).
         who = claims_in(str(answer.get("id_token") or ""))
-        email, wanted = str(who.get("email") or ""), self._email()
+        email = str(who.get("email") or "")
         about = who.get(_ABOUT) if isinstance(who.get(_ABOUT), dict) else {}
         try:
-            if wanted and email and email.lower() != wanted.lower():
-                raise ToolError(
-                    "That was another ChatGPT account than the one registered under this name. "
-                    "Choose the same account on both pages."
-                )
+            self.same(email)
             if not about.get("chatgpt_account_id"):
                 raise ToolError("OpenAI named no ChatGPT account for this sign-in. Try again.")
         except ToolError:
@@ -129,29 +113,27 @@ class BackendStep(Step):
             "email": email,
             "plan": str(about.get("chatgpt_plan_type") or ""),
             "client_id": CLIENT_ID,
-            "registered_at": time.time(),
+            "registered_at": self.keeper.read().get("registered_at") or time.time(),
             **tokens,
         }
 
 
-# --- the account's second client ---------------------------------------------------------
+# --- the client --------------------------------------------------------------------------
 
 
 class Backend(Direct):
-    """What an account without Codex does besides answering questions."""
+    """One account that signed in this way."""
 
     keeps = BackendKeeper
     answers = "/codex/responses"
     # The number is Codex's, and servers hide newer models from older ones. This asks for all.
     catalogue = "/codex/models?client_version=99.0.0"
     hears = True
+    search = {"type": "web_search", "external_web_access": True}  # Not from a cache.
 
     def __init__(self, settings: Settings, name: str, folder: str):
         super().__init__(settings, name, folder)
         self._limits: tuple[float, dict[str, Any]] = (0.0, {})
-
-    def signed_in(self) -> bool:
-        return bool(self.keeper.read().get("refresh_token"))
 
     def account(self) -> dict[str, Any]:
         found, plan = super().account(), self.keeper.read().get("plan")
@@ -181,6 +163,10 @@ class Backend(Direct):
             **({"x-openai-internal-codex-residency": str(region)} if region else {}),
         }
 
+    def conversation(self, rules: str, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        content = [{"type": "input_text", "text": rules}]
+        return {"input": [{"type": "message", "role": "developer", "content": content}, *messages]}
+
     def as_said(self, words: str) -> Any:
         return [{"type": "output_text", "text": words}]
 
@@ -199,6 +185,9 @@ class Backend(Direct):
             words = f"ChatGPT's servers refused this: {said or 'no reason given'}."
         else:
             words = said or code or "ChatGPT's servers gave no reason."
+        if status in (401, 403, 404):
+            words += f" If questions fail like this too, chatgpt_add_account with name={self.name}"
+            words += " and official=true signs in another way for them."
         about = [part for part in (code, f"HTTP {status}" if status else "") if part]
         return f"{words} [{', '.join(about)}]" if about else words
 

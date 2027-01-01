@@ -101,7 +101,6 @@ class FakeOpenAI:
         self.claims = {}  # Changes to the ID tokens.
         self.redirect_to = ""
         self.backend = FakeBackend(self)
-        self.browser = "a"  # Who signed in there last.
         self._codes, self._access, self._refresh, self._clients = {}, {}, {}, {}
         self._lock = threading.Lock()
         fake = self
@@ -188,6 +187,9 @@ class FakeOpenAI:
 
     def approve(self, page, who, language="en", **changes):
         """What the browser does once ``who`` signed in and allowed it: ``(status, page)``."""
+        if "/api/accounts/" not in page:
+            self.backend.who = who
+            return self.visit(page, language)
         asked = self.asked(page)
         assert asked["response_type"] == "code" and asked["code_challenge_method"] == "S256"
         assert asked["resource"] == RESOURCE and asked["scope"] == SCOPES
@@ -198,7 +200,7 @@ class FakeOpenAI:
             self._clients[client_id] = who
         else:
             assert "agent_name_hint" not in asked and client_id in self._clients
-        code, self.browser = secrets.token_hex(8), who
+        code = secrets.token_hex(8)
         self._codes[code] = {**asked, "client_id": client_id, "who": who}
         back = {"code": code, "scope": self.scope, "state": asked["state"], "client_id": client_id,
                 "iss": self.address, **changes}  # fmt: skip
