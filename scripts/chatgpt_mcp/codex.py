@@ -132,10 +132,10 @@ def find_codex(settings: Settings) -> str:
     if found:
         return found
     raise NoCodex(
-        "The Codex CLI is not installed on this computer. Questions, pictures to look at, web "
-        "search and decisions work without it: chatgpt_add_account opens OpenAI's sign-in page. "
-        "Making images, transcription, live voice and code work need Codex, which the user can "
-        f"install from {INSTALL} and sign in to with `codex login`, choosing ChatGPT."
+        "The Codex CLI is not installed on this computer. Everything but code work goes without "
+        "it: chatgpt_add_account opens OpenAI's sign-in page. Code reviews and code tasks need "
+        f"Codex, which the user can install from {INSTALL} and sign in to with `codex login`, "
+        "choosing ChatGPT."
     )
 
 
@@ -437,7 +437,7 @@ class Codex:
         if not isinstance(found, dict):
             raise NotSignedIn(
                 "Codex is not signed in. The user can run `codex login` in a terminal and choose "
-                "ChatGPT. For questions and web search only, chatgpt_add_account with "
+                "ChatGPT. For everything but code work, chatgpt_add_account with "
                 "without_codex=true signs in through the browser instead."
             )
         if found.get("type") != "chatgpt" and self.home:
@@ -468,28 +468,10 @@ class Codex:
         try:
             self.account()
             limits = self.limits(fresh=True)
-            bucket = limits.get("rateLimits")
         except ToolError as exc:
             raise ToolError(f"Nothing was started. {exc}") from None
-        bucket = bucket if isinstance(bucket, dict) else {}
-        full = [w for w in windows(bucket) if w["used_percent"] >= 100]
-        state = plan_state(limits)
-        if state == "available":
-            return limits
-        if state != "exhausted":
-            raise ToolError("Nothing was started: cannot confirm ordinary plan access.")
-        if not included_only and self.settings.allow_credits and credits_left(bucket):
-            return limits
-        resets = [w["resets"] for w in full if w.get("resets")]
-        when = f" It resets at {max(resets)}." if resets else ""
-        spare = ""
-        if not included_only and credits_left(bucket):
-            spare = (
-                " The account has extra credits, which cost money, so they are not used unless "
-                "the user sets CHATGPT_MCP_ALLOW_CREDITS=on."
-            )
         whose = f"the limit of the account {self.name}" if self.home else "the ChatGPT plan's limit"
-        raise PlanExhausted(f"Nothing was started: {whose} is used up.{when}{spare}")
+        return check_plan(limits, whose, self.settings.allow_credits, included_only)
 
     # -- threads --
 
@@ -527,6 +509,31 @@ class Codex:
     def models(self) -> list[dict[str, Any]]:
         found = self.ask("model/list", {"limit": 100}).get("data")
         return [m for m in found or [] if isinstance(m, dict) and m.get("model")]
+
+
+def check_plan(
+    limits: dict[str, Any], whose: str, allow_credits: bool, included_only: bool = False
+) -> dict[str, Any]:
+    """Hand ``limits`` back if the plan pays for the next job, and refuse it otherwise."""
+    bucket = limits.get("rateLimits")
+    bucket = bucket if isinstance(bucket, dict) else {}
+    state = plan_state(limits)
+    if state == "available":
+        return limits
+    if state != "exhausted":
+        raise ToolError("Nothing was started: cannot confirm ordinary plan access.")
+    if not included_only and allow_credits and credits_left(bucket):
+        return limits
+    full = [w for w in windows(bucket) if w["used_percent"] >= 100]
+    resets = [w["resets"] for w in full if w.get("resets")]
+    when = f" It resets at {max(resets)}." if resets else ""
+    spare = ""
+    if not included_only and credits_left(bucket):
+        spare = (
+            " The account has extra credits, which cost money, so they are not used unless "
+            "the user sets CHATGPT_MCP_ALLOW_CREDITS=on."
+        )
+    raise PlanExhausted(f"Nothing was started: {whose} is used up.{when}{spare}")
 
 
 def plan_state(limits: dict[str, Any]) -> str:

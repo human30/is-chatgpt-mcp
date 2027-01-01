@@ -1,8 +1,9 @@
 """A live voice conversation in a page that only this computer can open.
 
 An MCP tool can't carry sound, so the browser does: the page connects the microphone and the
-speaker straight to ChatGPT over WebRTC, and Codex signs the call in with the user's plan
-(``thread/realtime/*``, which OpenAI marks as experimental). This server sees the words only.
+speaker straight to ChatGPT over WebRTC, and the call runs on the user's plan. With Codex, Codex
+sets it up and reads along (``thread/realtime/*``, which OpenAI marks as experimental). Without it,
+``backend.py`` sets it up and the page passes on the words. This server never sees the sound.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Optional
 
-from .codex import Codex, Connection, Measurement, RpcFailed
+from .codex import Connection, Measurement, RpcFailed
 from .mcp_stdio import ToolError
 
 _ANSWER_WAIT_S = 45.0
@@ -29,9 +30,18 @@ _PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live.html")
 
 
 class LiveCall:
-    def __init__(self, codex: Codex, prepare: Callable[[Connection], str], about: dict[str, Any]):
-        """``prepare`` starts the locked Codex thread behind the voice and returns its ID."""
-        self._codex, self._prepare = codex, prepare
+    def __init__(
+        self,
+        client: Any,
+        prepare: Callable[[Connection], str],
+        about: dict[str, Any],
+        voice: Any = None,
+    ):
+        """``prepare`` starts the locked conversation behind the voice and returns its ID.
+
+        ``voice`` is the connection for a call without Codex, which the page has to tell it about.
+        """
+        self._client, self._prepare, self._voice = client, prepare, voice
         self.id = f"live-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
         self.instructions = about["instructions"]
         self.account = str(about.get("account") or "")
@@ -68,8 +78,8 @@ class LiveCall:
                 raise ToolError("This voice chat was already started once.")
             self._thread_id = "starting"
         try:
-            connection = self._connection = self._codex.connect()
-            measurement = Measurement(self._codex, self._included_only)
+            connection = self._connection = self._voice or self._client.connect()
+            measurement = Measurement(self._client, self._included_only)
             with self._changed:
                 if self.status == "ended":
                     measurement.cancel()
@@ -192,8 +202,15 @@ class LiveCall:
             "seconds": int(seconds),
             "limit": self.max_seconds,
             "account": self._shown_account,
+            "relays": self._voice is not None,
             "lines": [{"role": x["role"], "text": x["text"]} for x in self.lines],
         }
+
+    def heard(self, events: Any) -> list[dict[str, Any]]:
+        """What the page heard on the call, answered with what it should say there."""
+        if self._voice is None or self.status != "talking" or not isinstance(events, list):
+            return []
+        return self._voice.heard(events)
 
     def transcript(self) -> str:
         names = {"user": "User", "assistant": "ChatGPT"}
@@ -263,6 +280,11 @@ def _handler(call: LiveCall) -> type[BaseHTTPRequestHandler]:
                     self._json({"sdp": call.connect(body.decode("utf-8", "replace"))})
                 except ToolError as exc:
                     self._json({"error": str(exc)}, 502)
+            elif path == "heard":
+                try:
+                    self._json(call.heard(json.loads(body)))
+                except ValueError:
+                    self._reply(400, b"Not JSON", "text/plain")
             elif path == "end":
                 call.end("The user ended it.")
                 self._json(call.state())

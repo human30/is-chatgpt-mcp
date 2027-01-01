@@ -20,6 +20,8 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import ProxyHandler, Request, build_opener
 
+from fake_backend import FakeBackend
+
 RESOURCE = "https://api.openai.com/v1"
 SCOPES = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
 UNSUPPORTED = (
@@ -98,6 +100,8 @@ class FakeOpenAI:
         self.scope = SCOPES
         self.claims = {}  # Changes to the ID tokens.
         self.redirect_to = ""
+        self.backend = FakeBackend(self)
+        self.browser = "a"  # Who signed in there last.
         self._codes, self._access, self._refresh, self._clients = {}, {}, {}, {}
         self._lock = threading.Lock()
         fake = self
@@ -109,14 +113,17 @@ class FakeOpenAI:
                 pass
 
             def reply(self, code, body, **headers):
-                raw = json.dumps(body).encode()
+                raw = body if isinstance(body, bytes) else json.dumps(body).encode()
                 self.send_response(code)
                 for name, value in {"Content-Type": "application/json", **headers}.items():
                     self.send_header(name, value)
                 self.send_header("x-request-id", "req_made_up")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.wfile.write(raw)
+                except OSError:
+                    pass  # Nobody waits for this any more.
 
             def do_GET(self):
                 modulus, _ = signing_key()
@@ -131,6 +138,10 @@ class FakeOpenAI:
                 elif self.path == "/v1/models":
                     if fake.who(self):
                         self.reply(200, {"models": MODELS})
+                elif self.path.startswith("/oauth/authorize?"):
+                    fake.backend.page(self)
+                elif self.path.startswith("/backend-api/"):
+                    fake.backend.handle(self, b"")
                 else:
                     self.reply(404, {"detail": "unknown"})
 
@@ -138,6 +149,12 @@ class FakeOpenAI:
                 raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 if self.path == "/v1/responses":
                     fake.respond(self, json.loads(raw))
+                    return
+                if self.path.startswith("/oauth/"):
+                    fake.backend.sign_in(self, raw)
+                    return
+                if self.path.startswith("/backend-api/"):
+                    fake.backend.handle(self, raw)
                     return
                 form = {name: values[0] for name, values in parse_qs(raw.decode()).items()}
                 if self.path == "/api/accounts/oauth/token":
@@ -181,12 +198,17 @@ class FakeOpenAI:
             self._clients[client_id] = who
         else:
             assert "agent_name_hint" not in asked and client_id in self._clients
-        code = secrets.token_hex(8)
+        code, self.browser = secrets.token_hex(8), who
         self._codes[code] = {**asked, "client_id": client_id, "who": who}
         back = {"code": code, "scope": self.scope, "state": asked["state"], "client_id": client_id,
                 "iss": self.address, **changes}  # fmt: skip
         query = urlencode({name: value for name, value in back.items() if value is not None})
-        request = Request(f"{asked['redirect_uri']}?{query}", headers={"Accept-Language": language})
+        return self.visit(f"{asked['redirect_uri']}?{query}", language)
+
+    @staticmethod
+    def visit(page, language="en"):
+        """Open an address as the browser does, which follows every redirect."""
+        request = Request(page, headers={"Accept-Language": language})
         try:
             with build_opener(ProxyHandler({})).open(request, timeout=20) as answer:
                 return answer.status, answer.read().decode()
@@ -234,7 +256,7 @@ class FakeOpenAI:
         self._refresh.clear()
 
     def secrets(self):
-        return [*self._access, *self._refresh, *self._codes]
+        return [*self._access, *self._refresh, *self._codes, *self.backend.secrets()]
 
     # -- the API --
 
@@ -269,6 +291,9 @@ class FakeOpenAI:
             request.reply(400, {"error": error})
             return
         self.seen.append((who, body))
+        self.stream(request, self.answers)
+
+    def stream(self, request, answers):
         request.send_response(200)
         request.send_header("Content-Type", "text/event-stream")
         request.send_header("Transfer-Encoding", "chunked")
@@ -280,7 +305,7 @@ class FakeOpenAI:
                 request.wfile.write(f"{len(half):x}\r\n".encode() + half + b"\r\n")
                 request.wfile.flush()
 
-        turn = self.answers.pop(0) if self.answers else [says("Hello from the fake.")]
+        turn = answers.pop(0) if answers else [says("Hello from the fake.")]
         try:
             tell({"type": "response.created", "response": {"id": "r1"}})
             for item in turn:

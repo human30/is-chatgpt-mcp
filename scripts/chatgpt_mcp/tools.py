@@ -16,6 +16,7 @@ from contextlib import nullcontext
 from typing import Any, Callable, Optional
 
 from .accounts import DEFAULT, Account, Accounts, describe
+from .backend import DICTATION, IMAGE_MODEL, WHAT, Backend, Voice
 from .codex import INSTALL, Connection, PlanExhausted, plan_state, spend_limit, windows
 from .direct import Direct
 from .files import Outputs, data_url, extension, load_media, load_text_file, sniff, stamp
@@ -217,9 +218,19 @@ class Toolbox:
                 "choosing ChatGPT. After that it works without naming an account."
             )
         raise ToolError(
-            f"Nothing was started. {what} needs the Codex CLI: OpenAI doesn't offer it to a "
-            f"sign-in without Codex, which the account {account.name} is. {advice}"
+            f"Nothing was started. {what} needs the Codex CLI, and the account {account.name} "
+            f"works without it. {advice}"
         )
+
+    def _media_client(self, account: Account) -> Any:
+        """Who makes pictures, hears and talks for this account."""
+        if not account.has_media():
+            raise ToolError(
+                f"Nothing was started. The account {account.name} is signed in for questions, and "
+                f"{WHAT} need one more page of OpenAI's. chatgpt_add_account with the name "
+                f"{account.name} opens it."
+            )
+        return account.media
 
     def _account(self, args: dict[str, Any]) -> Account:
         talk_id = args.get("conversation")
@@ -255,10 +266,14 @@ class Toolbox:
 
     @staticmethod
     def _model(
-        account: Account, asked: Any, needs: tuple[str, ...] = (), prefer: str = ""
+        account: Account,
+        asked: Any,
+        needs: tuple[str, ...] = (),
+        prefer: str = "",
+        client: Any = None,
     ) -> dict[str, Any]:
         """A model of the plan that takes everything in ``needs``, checked before the turn."""
-        models = account.models()
+        models = account.models(client=client)
         able = [m for m in models if all(_takes(m, kind) for kind in needs)]
         if asked:
             chosen = next((m for m in models if asked in (m["model"], m.get("id"))), None)
@@ -285,9 +300,13 @@ class Toolbox:
             asked = next((e for e in ("low", "minimal", "none") if e in known), None)
         return {"effort": str(asked)} if asked else {}
 
-    def _sealed(self, account: Account, model: str, rules: str) -> Conversation:
+    def _sealed(
+        self, account: Account, model: str, rules: str, client: Any = None
+    ) -> Conversation:
         """A conversation in which the model has no tools at all."""
+        client = client or account.client
         return account.runs.open(
+            client,
             model=model,
             cwd=self.settings.empty_dir,
             sandbox="read-only",
@@ -296,17 +315,25 @@ class Toolbox:
             dynamicTools=[],
             baseInstructions=BASE,
             developerInstructions=rules,
-            config=account.client.locked(),
+            config=client.locked(),
         )
 
     def _locked(
-        self, account: Account, model: str, rules: str, web: bool = False, **features: bool
+        self,
+        account: Account,
+        model: str,
+        rules: str,
+        web: bool = False,
+        client: Any = None,
+        **features: bool,
     ) -> Conversation:
         """A conversation with one built-in tool, and no files, commands or user servers."""
-        config = account.client.locked(**features)
+        client = client or account.client
+        config = client.locked(**features)
         if web:
             config["web_search"] = "live"
         return account.runs.open(
+            client,
             model=model,
             cwd=self.settings.empty_dir,
             sandbox="read-only",
@@ -320,8 +347,7 @@ class Toolbox:
 
     def ask(self, account: Account, args: dict[str, Any], call: Call) -> Any:
         prompt = _required_text(args, "prompt")
-        if args.get("audio"):
-            self._codex_only(account, "Listening to recordings")
+        client = self._media_client(account) if args.get("audio") else account.client
         media, raws = self._media(args)
         attached, total_bytes = [], 0
         for path in args.get("files") or []:
@@ -345,7 +371,14 @@ class Toolbox:
             if fixed:
                 raise ToolError(f"{', '.join(fixed)} can only be set when a conversation starts.")
             talk = account.runs.talk(args["conversation"])
-        model = self._model(account, talk.model if talk else args.get("model"), needs)
+            if args.get("audio") and talk.client is not client:
+                raise ToolError(
+                    "This conversation started without a recording, so it can't take one now. "
+                    "Start a new one with the recording and put what matters into the prompt."
+                )
+            client = talk.client
+        asked = talk.model if talk else args.get("model")
+        model = self._model(account, asked, needs, client=client)
         turn: dict[str, Any] = {"input": [{"type": "text", "text": prompt}, *media]}
         turn.update(self._effort(model, args.get("reasoning_effort")))
         if args.get("json_schema") is not None:
@@ -359,14 +392,15 @@ class Toolbox:
             rules.append(f"Instructions for the answer:\n{args['system']}")
 
         def open_talk() -> Conversation:
+            order = (account, model["model"], "\n\n".join(rules))
             if args.get("web"):
-                return self._locked(account, model["model"], "\n\n".join(rules), web=True)
-            return self._sealed(account, model["model"], "\n\n".join(rules))
+                return self._locked(*order, web=True, client=client)
+            return self._sealed(*order, client=client)
 
         ext = "json" if args.get("json_schema") else "md"
         return self._go(
             account, "ask", args, raws, open_talk, turn, call, model=model, ext=ext, talking=True,
-            continued=talk,
+            continued=talk, client=client,
         )
 
     def _media(self, args: dict[str, Any]) -> tuple[list[dict[str, str]], list[bytes]]:
@@ -383,7 +417,23 @@ class Toolbox:
 
     def transcribe(self, account: Account, args: dict[str, Any], call: Call) -> Any:
         raw, mime = _recording(_required_text(args, "audio"))
-        model = self._model(account, args.get("model"), ("audio",))
+        client = self._media_client(account)
+        plain = not any(args.get(name) for name in ("model", "language", "speakers"))
+        if isinstance(client, Backend) and plain:
+            # ChatGPT's own dictation takes no wishes. With any, a model that hears does it.
+            return self._go(
+                account,
+                "transcribe",
+                args,
+                [raw],
+                lambda: account.runs.open(client, model=DICTATION),
+                {"input": [], "recording": (raw, mime)},
+                call,
+                model={"model": DICTATION},
+                ext="txt",
+                client=client,
+            )
+        model = self._model(account, args.get("model"), ("audio",), client=client)
         wishes = ["Transcribe this recording."]
         if args.get("language"):
             wishes.append(f"The language spoken is {str(args['language'])[:60]}.")
@@ -404,11 +454,12 @@ class Toolbox:
             "transcribe",
             args,
             [raw],
-            lambda: self._sealed(account, model["model"], TRANSCRIBE_RULES),
+            lambda: self._sealed(account, model["model"], TRANSCRIBE_RULES, client),
             turn,
             call,
             model=model,
             ext="txt",
+            client=client,
         )
 
     def decide(self, account: Account, args: dict[str, Any], call: Call) -> Any:
@@ -440,6 +491,22 @@ class Toolbox:
         prompt = _required_text(args, "prompt")
         count = args.get("n") or 1
         references, raws = self._media({"images": args.get("images")})
+        client = self._media_client(account)
+        if isinstance(client, Backend):
+            wish = {"count": count, "transparent": bool(args.get("transparent"))}
+            return self._go(
+                account,
+                "image",
+                args,
+                raws,
+                lambda: account.runs.open(client, model=IMAGE_MODEL),
+                {"input": [{"type": "text", "text": prompt}, *references], "pictures": wish},
+                call,
+                model={"model": IMAGE_MODEL},
+                images=count,
+                ext="png",
+                client=client,
+            )
         needs = ("image",) if references else ()
         model = self._model(account, None, needs, prefer=QUICK_MODEL)
         about = ""
@@ -594,7 +661,8 @@ class Toolbox:
 
     def start_live(self, account: Account, args: dict[str, Any], call: Call) -> Any:
         pool = args.get("_pool", [])
-        account.client.require_plan(included_only=bool(pool))
+        client = self._media_client(account)
+        client.require_plan(included_only=bool(pool))
         model = self._model(account, None)["model"]
         web = bool(args.get("web"))
         rules = LIVE_RULES
@@ -602,12 +670,15 @@ class Toolbox:
             rules += f"\n\nWhat this conversation is about:\n{args['instructions']}"
         behind = f"{ASK_RULES}\n\n{WEB_RULES}" if web else ASK_RULES
 
+        # Behind the voice is an ordinary conversation, in which it can have things looked up.
+        mind = account.client.connect() if isinstance(client, Backend) else None
+
         def prepare(connection: Connection) -> str:
             config = account.client.locked()
             if web:
                 config["web_search"] = "live"
             started = account.client.start_thread(
-                connection,
+                mind or connection,
                 model=model,
                 cwd=self.settings.empty_dir,
                 sandbox="read-only",
@@ -633,7 +704,8 @@ class Toolbox:
                 "shown_account": self._whose(account).get("account", ""),
                 "included_only": bool(pool),
             }
-            live = LiveCall(account.client, prepare, about)
+            voice = Voice(client, mind) if mind else None
+            live = LiveCall(client, prepare, about, voice)
             self._live = [*self._live[-9:], live]
         opened = args.get("open_browser", True) and open_in_browser(live.url)
         return {
@@ -708,21 +780,54 @@ class Toolbox:
     def _usage(self, account: Account, args: dict[str, Any], call: Call) -> Any:
         codex, who = account.client, account.client.account()
         if isinstance(codex, Direct):
-            return {
-                "account": account.name,
-                **describe(who),
-                "signed_in": "without Codex",
-                "included_quota": "unknown",
-                "limits": f"OpenAI shows this app's use and the limits only at {USAGE_PAGE}. The "
-                "user can also set a weekly limit for this app there.",
-                "extra_credits": "Used after the limit only if the user allowed apps to use them "
-                "on that page. OpenAI has this off at first.",
-                "tokens_since_this_server_started": dict(codex.tokens),
-            }
+            return self._usage_without_codex(account, codex, who)
         limits = codex.limits(fresh=True)
+        named = {"account": account.name, **describe(who)} if self.accounts.several() else {}
+        facts = {**named, **self._limits(limits, who)}
+        try:
+            spent = codex.ask("account/usage/read")
+        except ToolError:
+            spent = {}  # Older clients and some plans don't have it.
+        days = [d for d in spent.get("dailyUsageBuckets") or [] if isinstance(d, dict)]
+        if days:
+            facts["tokens_by_day"] = {d.get("startDate"): d.get("tokens") for d in days[-7:]}
+        facts["codex_version"] = codex.version
+        return facts
+
+    def _usage_without_codex(
+        self, account: Account, direct: Direct, who: dict[str, Any]
+    ) -> dict[str, Any]:
+        facts: dict[str, Any] = {
+            "account": account.name,
+            **describe(who),
+            "signed_in": "without Codex",
+        }
+        trouble = ""
+        if account.has_media():
+            try:
+                limits = account.media.limits(fresh=True)
+                facts.update(self._limits(limits, account.media.account()))
+            except ToolError as exc:
+                trouble = f"The numbers could not be read: {exc} "
+        else:
+            facts["not_signed_in_for"] = WHAT
+        if "limits" not in facts:
+            facts["included_quota"] = "unknown"
+            facts["limits"] = f"{trouble}{USAGE_PAGE} shows them to the user."
+        facts["questions"] = (
+            f"The user can set a weekly limit for them at {USAGE_PAGE}. After the plan's limit "
+            "they use extra credits only if the user allowed that there. OpenAI has this off at "
+            "first."
+        )
+        facts["tokens_since_this_server_started"] = {
+            name: direct.tokens[name] + getattr(account.media, "tokens", {}).get(name, 0)
+            for name in direct.tokens
+        }
+        return facts
+
+    def _limits(self, limits: dict[str, Any], who: dict[str, Any]) -> dict[str, Any]:
         main = limits.get("rateLimits") or {}
         facts: dict[str, Any] = {
-            **({"account": account.name, **describe(who)} if self.accounts.several() else {}),
             "plan": main.get("planType") or who.get("planType"),
             "limits": windows(main),
             "included_quota": plan_state(limits),
@@ -748,21 +853,22 @@ class Toolbox:
         resets = (limits.get("rateLimitResetCredits") or {}).get("availableCount")
         if resets:
             facts["free_limit_resets"] = resets
-        try:
-            spent = codex.ask("account/usage/read")
-        except ToolError:
-            spent = {}  # Older clients and some plans don't have it.
-        days = [d for d in spent.get("dailyUsageBuckets") or [] if isinstance(d, dict)]
-        if days:
-            facts["tokens_by_day"] = {d.get("startDate"): d.get("tokens") for d in days[-7:]}
-        facts["codex_version"] = codex.version
         return facts
 
     def list_models(self, account: Account, args: dict[str, Any], call: Call) -> Any:
-        rows = []
-        for model in account.models(fresh=True):
+        rows, hearing = [], set()
+        models = account.models(fresh=True)
+        if account.direct and account.has_media():
+            try:
+                found = account.models(fresh=True, client=account.media)
+                hearing = {m["model"] for m in found if _takes(m, "audio")}
+            except ToolError:
+                pass  # Questions have a list of their own.
+        for model in models:
             row = {"model": model["model"], "about": model.get("description")}
-            row["takes"] = model.get("inputModalities") or ["text", "image"]
+            row["takes"] = list(model.get("inputModalities") or ["text", "image"])
+            if model["model"] in hearing and "audio" not in row["takes"]:
+                row["takes"].append("audio")
             row["reasoning_efforts"] = _efforts(model)
             row["service_tiers"] = _tiers(model)
             row["default_service_tier"] = model.get("defaultServiceTier")
@@ -1111,8 +1217,8 @@ def _recommend_account(rows: list[dict[str, Any]]) -> Optional[str]:
     """Deterministic CodexBar-style ranking across accounts (informational only)."""
     usable = []
     for row in rows:
-        if row.get("included_quota") != "available":
-            continue
+        if row.get("included_quota") != "available" or "signed_in" in row:
+            continue  # An account without Codex can't do everything.
         lims = row.get("limits") or []
         on_track = all("runs_out_in" not in w for w in lims)
         min_left = min((w.get("left_percent", 0.0) for w in lims), default=0.0)
@@ -1184,7 +1290,7 @@ def build(box: Toolbox) -> list[Tool]:
                 ),
                 "images": _paths("Absolute paths of pictures (png, jpg, gif, webp).", 10),
                 "audio": _paths(
-                    "Absolute paths of recordings (wav, mp3, m4a, webm, ogg). Needs Codex.", 5
+                    "Absolute paths of recordings (wav, mp3, m4a, webm, ogg).", 5
                 ),
                 "web": _flag("Let it search the web. Default false."),
                 "model": model,
@@ -1207,9 +1313,9 @@ def build(box: Toolbox) -> list[Tool]:
         Tool(
             "chatgpt_transcribe",
             "Transcribe a recording",
-            "Turn speech in a sound file into text with a ChatGPT model that can hear. USES THE "
-            "PLAN'S LIMIT, not money. One file of up to 20 minutes and 50 MB. There are no "
-            "timestamps, and names or quiet words can be wrong. Needs Codex.",
+            "Turn speech in a sound file into text with ChatGPT. USES THE PLAN'S LIMIT, not money. "
+            "One file of up to 20 minutes and 50 MB. There are no timestamps, and names or quiet "
+            "words can be wrong.",
             {
                 "audio": _string("Absolute path of the file (wav, mp3, m4a, webm, ogg)."),
                 "language": _string("The language spoken, such as Korean. Default: it listens."),
@@ -1221,7 +1327,7 @@ def build(box: Toolbox) -> list[Tool]:
                 "save_to": SAVE_TO,
                 "wait_seconds": wait,
             },
-            box.on_account(box.transcribe, pooled=True, needs_codex="Transcription"),
+            box.on_account(box.transcribe, pooled=True),
             required=("audio",),
         ),
         Tool(
@@ -1271,7 +1377,7 @@ def build(box: Toolbox) -> list[Tool]:
             "Create pictures with ChatGPT's image model, or edit and combine the pictures you "
             "pass, and return the saved files' paths. The originals stay as they are. USES THE "
             "PLAN'S LIMIT 3 to 5 times faster than text, not money; the Free plan has no images. "
-            "Takes a minute or more. Needs Codex.",
+            "Takes a minute or more.",
             {
                 "prompt": _string(
                     "What the picture should show, or what to change, and its shape."
@@ -1286,7 +1392,7 @@ def build(box: Toolbox) -> list[Tool]:
                 "preview": preview,
                 "wait_seconds": wait,
             },
-            box.on_account(box.generate_image, pooled=True, needs_codex="Making images"),
+            box.on_account(box.generate_image, pooled=True),
             required=("prompt",),
         ),
         Tool(
@@ -1361,7 +1467,7 @@ def build(box: Toolbox) -> list[Tool]:
             "Open a page on this computer where the user talks with ChatGPT by microphone and "
             "speaker. EXPERIMENTAL. USES THE PLAN'S LIMIT while it is on, about as much as $0.05 "
             "of Codex usage a minute. The user must press Start, so call it only when they ask "
-            "for a voice chat. You can't hear it, but you can read it afterwards. Needs Codex.",
+            "for a voice chat. You can't hear it, but you can read it afterwards.",
             {
                 "instructions": _string("What to talk about or how to behave, with the context."),
                 "web": _flag("Let it look things up on the web. Default false."),
@@ -1370,7 +1476,7 @@ def build(box: Toolbox) -> list[Tool]:
                 "account": account,
                 "account_order": order,
             },
-            box.on_account(box.start_live, pooled=True, needs_codex="Live voice"),
+            box.on_account(box.start_live, pooled=True),
         ),
         Tool(
             "chatgpt_live_status",
@@ -1432,9 +1538,9 @@ def build(box: Toolbox) -> list[Tool]:
                     "out for a first account without Codex, which is then called main."
                 ),
                 "without_codex": _flag(
-                    "true signs in without the Codex CLI: enough for questions, web search and "
-                    "decisions. false signs in through Codex, which also has images, "
-                    "transcription, voice and code work. Default: through Codex if it is installed."
+                    "true signs in without the Codex CLI: enough for everything but code work. "
+                    "false signs in through Codex, which has that too. Default: through Codex if "
+                    "it is installed."
                 ),
                 "open_browser": _flag("Open the page in the user's browser. Default true."),
                 "wait_seconds": _whole(

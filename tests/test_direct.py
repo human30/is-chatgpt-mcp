@@ -14,7 +14,7 @@ import time
 import unittest
 
 from case import CodexCase
-from fake_chatgpt import png, wav
+from fake_chatgpt import png
 from fake_openai import FakeOpenAI, says
 from stdio_client import ROOT, Client
 
@@ -39,16 +39,16 @@ class Signing:
         self.assertEqual(facts["status"], "registered")
         return facts
 
-    def file_of(self, name):
-        return os.path.join(self.folder, "accounts", name, "sign-in.json")
+    def file_of(self, name, kind="sign-in.json"):
+        return os.path.join(self.folder, "accounts", name, kind)
 
-    def record(self, name="main"):
-        with open(self.file_of(name), encoding="utf-8") as handle:
+    def record(self, name="main", kind="sign-in.json"):
+        with open(self.file_of(name, kind), encoding="utf-8") as handle:
             return json.load(handle)
 
-    def change(self, name="main", **values):
-        record = {**self.record(name), **values}
-        with open(self.file_of(name), "w", encoding="utf-8") as handle:
+    def change(self, name="main", kind="sign-in.json", **values):
+        record = {**self.record(name, kind), **values}
+        with open(self.file_of(name, kind), "w", encoding="utf-8") as handle:
             json.dump(record, handle)
 
 
@@ -135,7 +135,7 @@ class SignInTest(DirectCase):
             self.assertEqual(facts["quota"], {"status": "unavailable"})
             usage = client.said("chatgpt_usage")
             self.assertEqual((usage["account"], usage["signed_in"]), ("main", "without Codex"))
-            self.assertIn(sign_in.USAGE_PAGE, usage["limits"])
+            self.assertIn(sign_in.USAGE_PAGE, usage["questions"])
             used = usage["tokens_since_this_server_started"]
             self.assertEqual(used, {"input": 10, "output": 5})
 
@@ -284,6 +284,7 @@ class SignInTest(DirectCase):
         self.assertEqual(facts["left"], ["main"])
         self.assertNotIn("warning", facts)
         self.assertEqual(self.openai.revoked, [token])
+        self.assertEqual(len(self.openai.backend.revoked), 1)
         self.assertFalse(os.path.exists(os.path.dirname(self.file_of("work"))))
         self.openai.broken = 400
         facts = self.client.said("chatgpt_remove_account", {"name": "main"})
@@ -398,7 +399,8 @@ class AskTest(DirectCase):
         self.assertEqual(len(self.openai.seen), 3)
         rows = self.client.said("chatgpt_models")["models"]
         self.assertEqual([row["model"] for row in rows], ["gpt-big", "gpt-6-luna", "gpt-plain"])
-        self.assertNotIn("audio", rows[0]["takes"])
+        takes = [["text", "image", "audio"], ["text"], ["text", "image"]]
+        self.assertEqual([row["takes"] for row in rows], takes)
 
     def test_web(self):
         search = {"type": "web_search_call", "action": {"type": "search", "query": "news"}}
@@ -421,16 +423,11 @@ class AskTest(DirectCase):
         self.assertEqual(self.openai.seen[0][1]["model"], "gpt-6-luna")
 
     def test_what_only_codex_can_do(self):
-        sound = self.file("a.wav", wav())
         os.makedirs(os.path.join(self.folder, "project", ".git"))
         project = os.path.join(self.folder, "project")
         for tool, asked in (
-            ("chatgpt_ask", {"prompt": "x", "audio": [sound]}),
-            ("chatgpt_transcribe", {"audio": sound}),
-            ("chatgpt_generate_image", {"prompt": "x"}),
             ("chatgpt_review_code", {"folder": project}),
             ("chatgpt_code_task", {"folder": project, "task": "x"}),
-            ("chatgpt_start_live", {"open_browser": False}),
         ):
             said = self.client.refused(tool, asked)
             self.assertIn("needs the Codex CLI", said)
@@ -514,7 +511,7 @@ class AskTest(DirectCase):
     def test_sign_ins_are_never_sent_or_replaced(self):
         kept = os.path.join(self.folder, "accounts")
         link = os.path.join(self.folder, "harmless.json")
-        places = [self.file_of("main")]
+        places = [self.file_of("main"), self.file_of("main", "codex-sign-in.json")]
         if os.name != "nt":
             os.symlink(self.file_of("main"), link)
             places.append(link)
@@ -550,8 +547,11 @@ class BothTest(Signing, CodexCase):
         _, facts = self.answer("chatgpt_ask", {"prompt": "x", "account": "light"})
         self.assertEqual(facts["account"], "light")
         self.assertEqual((len(self.fake.asked()), len(self.openai.seen)), (1, 1))
-        drawing = {"prompt": "x", "account": "light"}
-        said = self.client.refused("chatgpt_generate_image", drawing, 40)
+        job = self.client.said("chatgpt_generate_image", {"prompt": "x", "account": "light"}, 40)
+        self.assertEqual((job["account"], self.openai.backend.pictures), ("light", 1))
+        os.makedirs(os.path.join(self.folder, "project", ".git"))
+        review = {"folder": os.path.join(self.folder, "project"), "account": "light"}
+        said = self.client.refused("chatgpt_review_code", review, 40)
         self.assertIn("the account default, can do it", said)
         self.assertEqual(len(self.fake.asked()), 1)
         usage = self.client.said("chatgpt_usage", {}, 40)
@@ -574,8 +574,9 @@ class BothTest(Signing, CodexCase):
         self.add("a", client, name="light", without_codex=True)
         _, facts = self.answer("chatgpt_ask", {"prompt": "x"}, client)
         self.assertEqual(facts["account"], "light")
-        said = client.refused("chatgpt_generate_image", {"prompt": "x"}, 40)
-        self.assertIn("codex login", said)
+        os.makedirs(os.path.join(self.folder, "project", ".git"))
+        review = {"folder": os.path.join(self.folder, "project")}
+        self.assertIn("codex login", client.refused("chatgpt_review_code", review, 40))
         # An API key is somebody's choice to look at, not a reason to go elsewhere.
         home = self.fake.codex_home(os.path.join(self.folder, "key"), sign_in="apikey")
         said = self.start(CODEX_HOME=home).refused("chatgpt_ask", {"prompt": "x"}, 40)

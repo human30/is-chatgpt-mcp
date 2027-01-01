@@ -19,8 +19,8 @@ ChatGPT tools: ask ChatGPT models, search the web, make and edit images, transcr
 decide, review or change code, talk live, and see the plan's limits. Everything runs on the user's \
 own ChatGPT sign-in and uses their ChatGPT plan, never an API key.
 - There are two ways to sign in. With the Codex CLI everything here works. Without it, \
-chatgpt_add_account signs in through the browser, which covers chatgpt_ask (with pictures, text \
-files and web) and chatgpt_decide. The other tools say so when they miss Codex.
+chatgpt_add_account signs in through the browser, which covers everything but \
+chatgpt_review_code and chatgpt_code_task.
 - Read-only tools (chatgpt_ask, chatgpt_review_code, chatgpt_code_task with access=read) are \
 ready to use directly for second opinions, reviews, or parallel research when helpful. Tools \
 marked USES THE PLAN'S LIMIT take from it; check chatgpt_usage and ask before a large batch, \

@@ -5,7 +5,9 @@ There are two ways to sign in, and an account keeps the one it was registered wi
 - Through Codex, which keeps one sign-in per ``CODEX_HOME`` folder. The account called
   ``default`` is the one the user already has in Codex, and nothing about it changes. This file
   never sees a password or a token of these.
-- Without Codex, in the browser (``sign_in.py``). That covers questions, web search and decisions.
+- Without Codex, in the browser (``sign_in.py``). Such an account holds two sign-ins, made in one
+  visit: OpenAI's documented one for questions, and the one Codex uses for pictures, recordings and
+  live voice (``backend.py``). Only code work is left out.
 
 Every account but ``default`` has a folder here. The caller can pin an account or authorize an
 order for new jobs. Started jobs never move.
@@ -23,6 +25,7 @@ import unicodedata
 from typing import Any, Callable, Optional, Union
 
 from . import sign_in as siwc
+from .backend import WHAT, Backend, BackendStep
 from .codex import Codex, NoCodex, NotSignedIn, RpcFailed, Settings, has_codex
 from .direct import Direct
 from .mcp_stdio import Call, ToolError
@@ -32,24 +35,41 @@ DEFAULT = "default"
 FIRST = "main"  # For a first account without Codex, when the user gave no name.
 _MARK = "registered"  # Written once a sign-in worked, because a keychain leaves no file.
 _MODELS_FOR_S = 300.0
+_TWO_PAGES = (
+    " Two pages can follow each other. The first one is for questions, and the second one, for "
+    f"{WHAT}, calls itself Codex. Both are right."
+)
 
 
 class Account:
     """One account and everything that belongs to it: client, limits, jobs and conversations."""
 
-    def __init__(self, name: str, client: Union[Codex, Direct]):
+    def __init__(self, name: str, client: Union[Codex, Direct], media: Optional[Backend] = None):
         self.name, self.client = name, client
         self.direct = isinstance(client, Direct)
+        # What makes pictures, hears and talks. Codex does that too, an account without it has
+        # a client of its own for it.
+        self.media: Union[Codex, Direct] = media or client
         self.runs = Runs(client)
-        self._models: tuple[float, list[dict[str, Any]]] = (0.0, [])
+        self._models: dict[int, tuple[float, list[dict[str, Any]]]] = {}
 
-    def models(self, fresh: bool = False) -> list[dict[str, Any]]:
-        read_at, models = self._models
+    def has_media(self) -> bool:
+        return not isinstance(self.media, Backend) or self.media.signed_in()
+
+    def models(
+        self, fresh: bool = False, client: Union[Codex, Direct, None] = None
+    ) -> list[dict[str, Any]]:
+        client = client or self.client
+        read_at, models = self._models.get(id(client), (0.0, []))
         if fresh or not models or time.monotonic() - read_at > _MODELS_FOR_S:
-            self.client.account()
-            models = self.client.models()
-            self._models = (time.monotonic(), models)
+            client.account()
+            models = client.models()
+            self._models[id(client)] = (time.monotonic(), models)
         return models
+
+    def close(self) -> None:
+        for client in {id(c): c for c in (self.client, self.media)}.values():
+            client.close()
 
 
 class _CodexSignIn:
@@ -144,8 +164,14 @@ class Accounts:
         with self._lock:
             account = self._open.get(wanted)
             if account is None or account.direct != self._is_direct(wanted):
-                account = self._open[wanted] = Account(wanted, self._client(wanted))
+                account = self._open[wanted] = self._account(wanted, self._client(wanted))
             return account
+
+    def _account(self, name: str, client: Union[Codex, Direct]) -> Account:
+        media = None
+        if isinstance(client, Direct):
+            media = Backend(self.settings, name, self._folder(name))
+        return Account(name, client, media)
 
     def unnamed(self) -> str:
         """The account for a call that names none: Codex's own, or the first one without Codex.
@@ -180,7 +206,7 @@ class Accounts:
             if account.direct:
                 raise ToolError(
                     "The account order takes only accounts signed in through Codex. "
-                    f"{account.name} works without it, and OpenAI shows no limit to check first."
+                    f"{account.name} works without it."
                 )
         return accounts
 
@@ -238,7 +264,8 @@ class Accounts:
             attempt = self._signing
             if attempt is None or attempt.name != name:
                 if known is not None and (facts := self._signed_in(name)):
-                    return {**facts, "status": "already registered"}
+                    if self.get(name).has_media():
+                        return {**facts, "status": "already registered"}
                 self._drop()  # One page at a time, because all of them report to one address.
                 attempt = self._start(name, direct, known is None)
                 opened = show(attempt.page.page)
@@ -257,7 +284,8 @@ class Accounts:
                     "page": attempt.page.page,
                     "opened_in_browser": opened,
                     "next": "The user signs in on this page, on this computer, with the account "
-                    "to add. Then call chatgpt_add_account with the same name again.",
+                    f"to add.{_TWO_PAGES if direct else ''} Then call chatgpt_add_account with "
+                    "the same name again.",
                 }
             call.sleep(min(0.2, left))
         with self._lock:
@@ -280,8 +308,7 @@ class Accounts:
         attempt = self._signing = _Attempt(name, client, new)
         try:
             if isinstance(client, Direct):
-                host = siwc.host_id(self.settings.accounts_dir)
-                attempt.page = siwc.BrowserSignIn(client.keeper, host)
+                attempt.page = siwc.BrowserSignIn(self._steps(name, client))
             else:
                 attempt.page = _CodexSignIn(client)
         except OSError as exc:
@@ -292,16 +319,28 @@ class Accounts:
             raise
         return attempt
 
+    def _steps(self, name: str, client: Direct) -> list[siwc.Step]:
+        """The sign-ins that an account without Codex still misses."""
+        media = Backend(self.settings, name, self._folder(name))
+        steps: list[siwc.Step] = []
+        if not client.keeper.read().get("refresh_token"):
+            steps.append(siwc.PlanStep(client.keeper, siwc.host_id(self.settings.accounts_dir)))
+        if not media.signed_in():
+            email = lambda: str(client.keeper.read().get("email") or "")  # noqa: E731
+            steps.append(BackendStep(media.keeper, email, alone=not steps))
+        return steps
+
     def _finish(self, attempt: _Attempt, outcome: dict[str, Any]) -> dict[str, Any]:
         name, client = attempt.name, attempt.client
         if not outcome.get("success"):
             self._drop()
+            how = "was not registered" if attempt.new else "was not signed in"
             raise ToolError(
-                f"{name} was not registered. OpenAI's sign-in said: "
+                f"{name} {how}. OpenAI's sign-in said: "
                 f"{str(outcome.get('error') or 'nothing')[:600]}"
             )
         if isinstance(client, Direct):
-            return self._finish_direct(attempt)
+            return self._finish_direct(attempt, outcome)
         try:
             client.forget_account()
             who = _identity(client)
@@ -323,14 +362,14 @@ class Accounts:
             raise ToolError(str(exc)) from None
         self._signing = None
         if name not in self._open:
-            self._open[name] = Account(name, client)
+            self._open[name] = self._account(name, client)
         return {
             **(self._signed_in(name) or {"account": name}),
             "status": "registered",
             "next": f"Pass account={name} to pin a job to this account.",
         }
 
-    def _finish_direct(self, attempt: _Attempt) -> dict[str, Any]:
+    def _finish_direct(self, attempt: _Attempt, outcome: dict[str, Any]) -> dict[str, Any]:
         """The sign-in saved itself, so that it holds even when nobody asks for it again."""
         name = attempt.name
         self._signing = None
@@ -338,12 +377,14 @@ class Accounts:
         facts = {
             **(self._signed_in(name) or {"account": name}),
             "status": "registered",
-            "works_with": "chatgpt_ask (also pictures, text files and web) and chatgpt_decide",
-            "needs_codex_instead": "making images, transcription, live voice, code review and "
-            "code tasks",
-            "next": "Tell the user that questions from here now use their ChatGPT plan, and that "
-            f"they can see and limit this app's use at {siwc.USAGE_PAGE}.",
+            "works_with": "everything here but code reviews and code tasks, which need Codex",
+            "next": "Tell the user that what they do from here now uses their ChatGPT plan, and "
+            f"that {siwc.USAGE_PAGE} shows how much.",
         }
+        if outcome.get("missing"):
+            facts["works_with"] = "questions (also with pictures, text files and web) and decisions"
+            facts["not_yet"] = f"{outcome['missing']}: {str(outcome.get('error'))[:600]}"
+            facts["next"] += f" chatgpt_add_account with name={name} tries the missing part again."
         if self.unnamed() != name:
             facts["next"] += f" Pass account={name} to use this account."
         email = attempt.client.account().get("email")
@@ -369,9 +410,8 @@ class Accounts:
             return
         if isinstance(attempt.page, siwc.BrowserSignIn):
             attempt.page.cancel()
-            outcome = attempt.page.ended()
-            if outcome and outcome.get("success"):
-                return  # It worked a moment ago, and only nobody had asked yet.
+            if attempt.page.saved:
+                return  # It worked, at least in part, and only nobody had asked yet.
         if attempt.new:
             attempt.client.close()
             _delete(self._folder(attempt.name))
@@ -407,7 +447,9 @@ class Accounts:
             if self._signing and self._signing.name == account.name:
                 self._drop()
             if isinstance(account.client, Direct):
-                if not account.client.keeper.sign_out():
+                media = account.media
+                ended = [client.keeper.sign_out() for client in (account.client, media)]
+                if not all(ended):
                     facts["warning"] = "OpenAI did not confirm that the sign-in ended."
                 facts["next"] = (
                     "ChatGPT still lists this app under Settings > Security and login. The user "
@@ -418,7 +460,7 @@ class Accounts:
                     account.client.ask("account/logout", None, 20)
                 except ToolError:
                     pass  # Signed out already, or offline: the folder goes anyway.
-            account.client.close()
+            account.close()
             self._open.pop(account.name, None)
             _delete(self._folder(account.name))
         return {**facts, "left": self.names()}
@@ -427,7 +469,7 @@ class Accounts:
         with self._lock:
             self._drop()
             for account in self._open.values():
-                account.client.close()
+                account.close()
 
 
 def describe(found: dict[str, Any]) -> dict[str, Any]:
