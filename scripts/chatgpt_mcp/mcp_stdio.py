@@ -296,17 +296,22 @@ class Server:
                 answer(_error(None, RpcError(INVALID_REQUEST, "Not a JSON-RPC request")))
             return
         method = message["method"]
-        params = message.get("params")
-        params = params if isinstance(params, dict) else {}
+        raw_params = message.get("params")
         if "id" not in message:
-            if method == "notifications/cancelled":
+            if method == "notifications/cancelled" and isinstance(raw_params, dict):
                 with self._calls_lock:
-                    call = self._calls.get(_key(params.get("requestId")))
+                    call = self._calls.get(_key(raw_params.get("requestId")))
                 if call:
                     call.cancelled.set()
             return
         request_id = message["id"]
         try:
+            if raw_params is None or raw_params == []:
+                params: dict[str, Any] = {}
+            elif isinstance(raw_params, dict):
+                params = raw_params
+            else:
+                raise RpcError(INVALID_PARAMS, "params must be an object")
             modern = self._modern_version(params) or method == "server/discover"
             if method == "tools/call":
                 self._start_call(request_id, params, modern, answer)

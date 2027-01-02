@@ -250,6 +250,18 @@ class ReviewTest(ToolCase):
         broken = [tools._repo_state(os.path.join(self.folder, "gone"), None, None) for _ in "ab"]
         self.assertNotEqual(*broken)  # Unknown is never the same as before.
 
+    def test_an_unresolved_commit_is_never_reused(self):
+        first = tools._repo_state(self.project, "", "nonexistent-ref")
+        second = tools._repo_state(self.project, "", "nonexistent-ref")
+        self.assertNotEqual(first, second)
+        self.assertNotEqual(
+            tools._repo_state(self.project, None, "nonexistent-ref"),
+            tools._repo_state(self.project, None, "nonexistent-ref"),
+        )
+        job = self.review(commit="nonexistent-ref")
+        self.finish(job)
+        self.assertNotEqual(self.review(commit="nonexistent-ref"), job)
+
 
 class DecisionTest(ToolCase):
     questions = [

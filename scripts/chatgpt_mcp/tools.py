@@ -1209,7 +1209,8 @@ def _repo_state(folder: str, base: Optional[str], commit: Optional[str]) -> str:
 
     try:
         if commit:
-            return fingerprint(resolve(commit))
+            resolved = resolve(commit)
+            return fingerprint(resolved) if resolved else secrets.token_hex(16)
         root = os.fsdecode(git(folder, "rev-parse", "--show-toplevel").rstrip(b"\r\n"))
         head = git(root, "rev-parse", "HEAD")
         staged = git(root, "diff", "--cached", "--raw", "--no-abbrev", "-z", "HEAD")
