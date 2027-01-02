@@ -10,7 +10,7 @@ import unittest
 from stdio_client import ROOT
 
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
-from chatgpt_mcp.mcp_stdio import INVALID_REQUEST, Server, Tool
+from chatgpt_mcp.mcp_stdio import INVALID_PARAMS, INVALID_REQUEST, Server, Tool
 
 
 def request(number, method="ping", **params):
@@ -88,6 +88,76 @@ class BatchTest(ServerCase):
         for message in (5, []):
             self.server._receive(message)
             self.assertEqual(self.sent.pop()["error"]["code"], INVALID_REQUEST)
+
+
+class ParamsTest(ServerCase):
+    def test_non_object_params_return_invalid_params(self):
+        for number, bad in enumerate((["bad"], "bad", "", 42, 0, True, False), 1):
+            with self.subTest(params=bad):
+                self.server._receive(
+                    {"jsonrpc": "2.0", "id": number, "method": "ping", "params": bad}
+                )
+                answer = self.sent.pop()
+                self.assertEqual(answer["id"], number)
+                self.assertEqual(answer["error"]["code"], INVALID_PARAMS)
+                self.assertEqual(answer["error"]["message"], "params must be an object")
+
+        self.server._receive(
+            {"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": ["bad"]}
+        )
+        self.join()
+        answer = self.sent.pop()
+        self.assertEqual(answer["id"], 99)
+        self.assertEqual(answer["error"]["code"], INVALID_PARAMS)
+        self.assertEqual(answer["error"]["message"], "params must be an object")
+        self.assertEqual(self.ran, [])
+
+    def test_non_object_params_in_batch_requests(self):
+        batch = [
+            {"jsonrpc": "2.0", "id": 1, "method": "ping", "params": ["bad"]},
+            {"jsonrpc": "2.0", "id": 2, "method": "ping", "params": "bad"},
+            {"jsonrpc": "2.0", "id": 3, "method": "ping", "params": 42},
+            {"jsonrpc": "2.0", "id": 4, "method": "ping", "params": True},
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "work"}},
+            {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": "bad"},
+        ]
+        self.server._receive(batch)
+        self.join()
+        (answers,) = self.sent
+        by_id = {answer["id"]: answer for answer in answers}
+        self.assertEqual(set(by_id), {1, 2, 3, 4, 5})
+        for number in (1, 2, 3, 4):
+            self.assertEqual(by_id[number]["error"]["code"], INVALID_PARAMS)
+            self.assertEqual(by_id[number]["error"]["message"], "params must be an object")
+        self.assertEqual(by_id[5]["result"]["isError"], False)
+        self.assertEqual(self.ran, [1])
+
+    def test_empty_null_omitted_and_object_params_succeed(self):
+        messages = [
+            {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 2, "method": "ping", "params": None},
+            {"jsonrpc": "2.0", "id": 3, "method": "ping", "params": []},
+            {"jsonrpc": "2.0", "id": 4, "method": "ping", "params": {}},
+        ]
+        for message in messages:
+            with self.subTest(id=message["id"]):
+                self.server._receive(message)
+                answer = self.sent.pop()
+                self.assertEqual(answer, {"jsonrpc": "2.0", "id": message["id"], "result": {}})
+
+        self.server._receive(messages)
+        (answers,) = self.sent
+        by_id = {answer["id"]: answer for answer in answers}
+        self.assertEqual(set(by_id), {1, 2, 3, 4})
+        for number in (1, 2, 3, 4):
+            self.assertEqual(by_id[number]["result"], {})
+
+    def test_notification_with_non_object_params_is_ignored(self):
+        for bad in ("bad", ["bad"], 42, True):
+            self.server._receive(
+                {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": bad}
+            )
+        self.assertEqual(self.sent, [])
 
 
 if __name__ == "__main__":
