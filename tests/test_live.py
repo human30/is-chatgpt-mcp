@@ -162,6 +162,8 @@ class EndedEarlyTest(unittest.TestCase):
 
     def watch(self, thread_id, watcher):
         self.watchers[thread_id] = watcher
+        if watcher:
+            self.reach("watch")
 
     def request(self, method, params=None, timeout=60):
         if method != "account/rateLimits/read":
@@ -195,6 +197,12 @@ class EndedEarlyTest(unittest.TestCase):
 
     def test_while_the_conversation_is_made(self):
         asked = self.end_at("prepare")
+        self.assertNotIn("thread/realtime/start", asked)
+        self.assertEqual(asked.count("thread/unsubscribe"), 1)
+        self.assertIsNone(self.watchers["t1"])
+
+    def test_just_before_the_call_is_asked_for(self):
+        asked = self.end_at("watch")
         self.assertNotIn("thread/realtime/start", asked)
         self.assertEqual(asked.count("thread/unsubscribe"), 1)
         self.assertIsNone(self.watchers["t1"])

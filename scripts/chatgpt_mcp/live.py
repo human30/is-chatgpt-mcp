@@ -117,6 +117,7 @@ class LiveCall:
             "includeStartupContext": False,
             "prompt": self.instructions,
         }
+        self._go_on()  # The last look: from here on the call has to be stopped, too.
         connection.request("thread/realtime/start", order, 60)
 
     def _go_on(self) -> None:
