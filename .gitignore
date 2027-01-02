@@ -3,3 +3,8 @@ __pycache__/
 .env
 .DS_Store
 .venv/
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/

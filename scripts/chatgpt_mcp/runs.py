@@ -10,6 +10,8 @@ import secrets
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import Future
+from concurrent.futures import wait as wait_for
 from typing import Any, Callable, Optional, Union
 
 from .codex import Codex, Connection, Measurement, RpcFailed
@@ -64,12 +66,15 @@ class Run:
         key: str,
         talk: Conversation,
         images: int,
-        keep: Callable[["Run"], None],
+        keep: Callable[["Run", str], None],
         about: dict[str, Any],
         measurement: Measurement,
+        state: str = "",
+        shape: Callable[[str], str] = lambda answer: answer,
     ):
         self.id = f"{kind}-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
         self.kind, self.key, self.talk, self.about = kind, key, talk, about
+        self.state = state
         self.created = time.time()
         self.model = talk.model
         self.wanted_images = images
@@ -91,7 +96,7 @@ class Run:
         self._steer_lock = threading.Lock()
         self._finishing = threading.Lock()
         self.quota: dict[str, Any] = {"status": "pending"}
-        self._keep = keep
+        self._keep, self._shape = keep, shape
         self._said: list[tuple[str, str]] = []
         self._trouble = ""
         self._stopping = False
@@ -225,7 +230,12 @@ class Run:
         if self.images:
             self._finish("completed", "")
         elif status == "completed" and not self.wanted_images:
-            self._finish("completed", "")
+            try:
+                self.text = self._shape(self.text)
+            except ToolError as exc:
+                self._finish("failed", str(exc))
+            else:
+                self._finish("completed", "")
         elif status == "interrupted" and self._stopping:
             self._finish("stopped", "It was stopped on request.")
         else:
@@ -238,7 +248,7 @@ class Run:
         if not self._finishing.acquire(blocking=False):
             return
         try:
-            self._keep(self)  # Results reach the disk even when nobody waits any more.
+            self._keep(self, status)  # Results reach the disk even when nobody waits any more.
         except (OSError, ToolError) as exc:
             reason = f"{reason} The result could not be saved: {exc}".strip()
         self.finished_at = time.time()
@@ -268,7 +278,7 @@ class Runs:
     def __init__(self) -> None:
         self._runs: OrderedDict[str, Run] = OrderedDict()
         self._talks: OrderedDict[str, Conversation] = OrderedDict()
-        self._starting = 0
+        self._starting: dict[str, Future[Run]] = {}  # Jobs that have no run yet, by their key.
         self._lock = threading.RLock()
 
     # -- conversations --
@@ -325,48 +335,67 @@ class Runs:
         images: int = 0,
         included_only: bool = False,
         continued: Optional[Conversation] = None,
-        keep: Callable[[Run], None] = lambda run: None,
+        keep: Callable[[Run, str], None] = lambda run, status: None,
+        shape: Callable[[str], str] = lambda answer: answer,
+        state: str = "",
+        call: Optional[Call] = None,
         **about: Any,
     ) -> Run:
-        """Start one turn, or hand back the same request that is running or was never fetched."""
+        """Start one turn, or hand back the same request that is running or was never fetched.
+
+        ``shape`` makes the final text of a whole answer, or refuses it with a ToolError. ``state``
+        says what the request looks at; a finished job is handed back only while that is the same.
+        """
         with self._lock:
-            existing = self.unclaimed(key)
+            existing = self.unclaimed(key, state)
             if existing:
                 return existing
-            running = sum(1 for run in self._runs.values() if run.status == "running")
-            if running + self._starting >= MAX_RUNNING:
-                raise ToolError(
-                    f"{MAX_RUNNING} ChatGPT jobs are already going. Wait for one to finish; "
-                    "chatgpt_job_status lists them."
-                )
-            if continued and continued.busy:
-                raise ToolError("That conversation is still answering. Wait for it to finish.")
-            self._starting += 1
-            if continued:
-                continued.busy = True
+            starting = self._starting.get(key)
+            first = starting is None
+            if starting is None:
+                running = sum(1 for run in self._runs.values() if run.status == "running")
+                if running + len(self._starting) >= MAX_RUNNING:
+                    raise ToolError(
+                        f"{MAX_RUNNING} ChatGPT jobs are already going. Wait for one to finish; "
+                        "chatgpt_job_status lists them."
+                    )
+                if continued and continued.busy:
+                    raise ToolError(
+                        "That conversation is still answering. Wait for it to finish."
+                    )
+                starting = self._starting[key] = Future()
+                if continued:
+                    continued.busy = True
+        if not first:  # Someone is starting this very job, so it ends the same way for both.
+            while not wait_for([starting], 0.1).done:
+                if call:
+                    call.check()
+            return starting.result()
         measurement: Optional[Measurement] = None
         try:
             measurement = Measurement(client, included_only)
             talk = continued or open_talk()
-        except Exception:
+        except BaseException as exc:
             if measurement is not None:
                 measurement.cancel()
             with self._lock:
-                self._starting -= 1
+                del self._starting[key]
                 if continued:
                     continued.busy = False
+            starting.set_exception(exc)
             raise
         with self._lock:
-            self._starting -= 1
-            run = Run(kind, key, talk, images, keep, about, measurement)
+            run = Run(kind, key, talk, images, keep, about, measurement, state, shape)
             talk.included_only = included_only
             talk.busy = True
             self._runs[run.id] = run
+            del self._starting[key]  # From here on ``unclaimed`` finds it.
             while len(self._runs) > _KEEP_RUNS:
                 oldest = next((r.id for r in self._runs.values() if r.done.is_set()), None)
                 if oldest is None:
                     break
                 self._runs.pop(oldest)
+        starting.set_result(run)
         talk.connection.watch(talk.thread_id, run.watch)
         try:
             answer = talk.connection.request(method, {"threadId": talk.thread_id, **params}, 60)
@@ -382,12 +411,13 @@ class Runs:
                 threading.Thread(target=run.stop, daemon=True).start()
         return run
 
-    def unclaimed(self, key: str) -> Optional[Run]:
+    def unclaimed(self, key: str, state: str = "") -> Optional[Run]:
+        """The same request, if it still runs or if its result is fresh and was never fetched."""
         with self._lock:
             for run in reversed(self._runs.values()):
                 if run.key != key or run.delivered:
                     continue
-                fresh = time.time() - run.finished_at < KEEP_UNCLAIMED_S
+                fresh = run.state == state and time.time() - run.finished_at < KEEP_UNCLAIMED_S
                 if run.status == "running" or fresh:
                     return run
         return None

@@ -217,4 +217,10 @@ python3 -m unittest discover -s tests
 
 Most tests need the `codex` command and are skipped without it. They use neither your sign-in nor your limit.
 
+The others need only Python and talk to nothing outside this computer. To run just those, as CI does, where `codex` is installed or `CI` is set:
+
+```bash
+env -u CI TEST_CODEX= PATH=/usr/bin:/bin python3 -m unittest discover -s tests
+```
+
 [MIT License](LICENSE)

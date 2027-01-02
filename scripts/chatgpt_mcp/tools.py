@@ -479,7 +479,7 @@ class Toolbox:
             model=model,
             ext="json",
             client=client,
-            questions=args["questions"],
+            shape=lambda answer: _decisions(answer, args["questions"]),
         )
 
     # -- pictures ----------------------------------------------------------------------
@@ -574,7 +574,7 @@ class Toolbox:
             account,
             "review",
             args,
-            [time.strftime("%Y%m%d%H%M").encode()],  # The code may have changed since.
+            [],
             lambda: self._in_folder(
                 account, folder, model["model"], _tier(model, args), effort=effort.get("effort", "")
             ),
@@ -583,6 +583,7 @@ class Toolbox:
             model=model,
             method="review/start",
             client=account.usual,
+            state=_repo_state(folder, base, commit),  # An old review says nothing about new code.
         )
 
     def code_task(self, account: Account, args: dict[str, Any], call: Call) -> Any:
@@ -924,6 +925,7 @@ class Toolbox:
         images: int = 0,
         talking: bool = False,
         continued: Optional[Conversation] = None,
+        state: str = "",
         **about: Any,
     ) -> Any:
         plan = self.outputs.plan(args.get("save_to"), stamp(f"chatgpt-{kind}"))
@@ -938,7 +940,7 @@ class Toolbox:
         # Serialize only lookup + submission, never the wait for the answer.
         with self._pool_lock if pool else nullcontext():
             for owner in self.accounts.opened() if pool else ():
-                if owner.name in pool and (existing := owner.runs.unclaimed(key)):
+                if owner.name in pool and (existing := owner.runs.unclaimed(key, state)):
                     account, run = owner, existing
                     break
             else:
@@ -951,6 +953,8 @@ class Toolbox:
                     client=client,
                     images=images,
                     keep=self._keep,
+                    state=state,
+                    call=call,
                     plan=plan,
                     ext=ext,
                     save="save_to" in args,
@@ -971,7 +975,9 @@ class Toolbox:
                 raise _AccountError(account, exc) from None
             raise
 
-    def _keep(self, run: Run) -> None:
+    def _keep(self, run: Run, status: str) -> None:
+        if run.kind == "decide" and status != "completed":
+            return  # Half an answer isn't the JSON that the file promises.
         plan, ext = run.about["plan"], run.about["ext"]
         for raw in run.images:
             run.files.append(self.outputs.save(plan, raw, extension(sniff(raw), "png")))
@@ -1008,8 +1014,6 @@ class Toolbox:
                 facts["note"] = f"ChatGPT made {len(run.images)} of {run.wanted_images} pictures."
             return [text(facts), *(_previews(run.files) if preview else [])]
         answer = run.text
-        if run.kind == "decide" and run.status == "completed":
-            answer = _checked(answer, run.about["questions"])
         if run.about.get("edits"):
             facts["changed_files"] = run.changed
             if place.get("worktree") and not unused:
@@ -1142,25 +1146,84 @@ def _strict(fields: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _checked(answer: str, questions: list[dict[str, Any]]) -> str:
-    """The decisions beside their questions, or an error when one of them doesn't fit."""
+def _decisions(answer: str, questions: list[dict[str, Any]]) -> str:
+    """The decisions beside their questions, or an error when they break the schema."""
     try:
         found = json.loads(answer)
-        rows = []
-        for number, question in enumerate(questions, 1):
-            row = found[f"q{number}"]
-            value, kind = row["answer"], question["type"]
-            fits = isinstance(value, bool) if kind == "yes_no" else not isinstance(value, bool)
-            if kind == "choice":
-                fits = value in [str(c) for c in question["choices"]]
-            elif kind == "score":
-                fits = fits and question.get("min", 0) <= value <= question.get("max", 10)
-            if not fits:
-                raise ValueError(value)
-            rows.append({"question": question["question"], **row})
-    except (ValueError, KeyError, TypeError):
-        raise ToolError(f"ChatGPT's answer did not fit the questions: {answer[:500]}") from None
+    except (ValueError, RecursionError):
+        found = None
+    rows = []
+    fits = _has_only(found, [f"q{number}" for number in range(1, len(questions) + 1)])
+    for number, question in enumerate(questions, 1) if fits else ():
+        row = found[f"q{number}"]
+        if not (_has_only(row, ["answer", "confidence", "reason"]) and _answers(row, question)):
+            fits = False
+            break
+        rows.append({
+            "question": question["question"],
+            "answer": row["answer"],
+            "confidence": row["confidence"],
+            "reason": row["reason"],
+        })  # fmt: skip
+    if not fits:
+        raise ToolError("The answer did not fit the questions.")
     return json.dumps({"decisions": rows}, ensure_ascii=False, indent=1)
+
+
+def _has_only(value: Any, names: list[str]) -> bool:
+    return isinstance(value, dict) and set(value) == set(names)
+
+
+def _answers(row: dict[str, Any], question: dict[str, Any]) -> bool:
+    value, kind = row["answer"], question["type"]
+    if kind == "yes_no":
+        fits = isinstance(value, bool)
+    elif kind == "choice":
+        fits = isinstance(value, str) and value in [str(c) for c in question["choices"]]
+    else:
+        fits = _whole_within(value, question.get("min", 0), question.get("max", 10))
+    return fits and _whole_within(row["confidence"], 0, 100) and isinstance(row["reason"], str)
+
+
+def _whole_within(value: Any, low: int, high: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+
+
+def _repo_state(folder: str, base: Optional[str], commit: Optional[str]) -> str:
+    """What a review would look at, as a hash that changes with it.
+
+    When Git can't tell, it is a new one each time, so that no old review passes for a new one.
+    """
+
+    def git(place: str, *args: str, may_fail: bool = False) -> bytes:
+        # A look must not write to the repository or start a program that its settings name.
+        done = subprocess.run(
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", place, *args],
+            capture_output=True, timeout=10, check=not may_fail,
+        )
+        return done.stdout
+
+    def resolve(name: str) -> bytes:  # Codex may know a name that Git doesn't.
+        wanted = ("rev-parse", "--verify", "--quiet", f"{name}^{{commit}}")
+        return git(folder, *wanted, may_fail=True)
+
+    try:
+        if commit:
+            return fingerprint(resolve(commit))
+        root = os.fsdecode(git(folder, "rev-parse", "--show-toplevel").rstrip(b"\r\n"))
+        head = git(root, "rev-parse", "HEAD")
+        staged = git(root, "diff", "--cached", "--raw", "--no-abbrev", "-z", "HEAD")
+        others = ("--modified", "--others", "--exclude-standard")
+        seen: list[Any] = []
+        for name in sorted(set(git(root, "ls-files", "-z", *others).split(b"\0")) - {b""}):
+            try:
+                info = os.lstat(os.path.join(root, os.fsdecode(name)))
+                seen += [name, [info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns]]
+            except FileNotFoundError:
+                seen += [name, "deleted"]
+        return fingerprint(head, resolve(base) if base else b"", staged, *seen)
+    except (OSError, subprocess.SubprocessError):
+        return secrets.token_hex(16)
 
 
 def _create_worktree(folder: str, data_dir: str) -> str:
@@ -1289,7 +1352,8 @@ def build(box: Toolbox) -> list[Tool]:
                 "system": _string("Standing instructions for the answer. Optional."),
                 "files": _paths(
                     "Absolute paths of local UTF-8 text or code files to read and attach as "
-                    "context (up to 10 files, 256 KB total).",
+                    f"context (up to 10 files, {MAX_CONTEXT_FILE // 1024} KB each, "
+                    f"{MAX_CONTEXT_TOTAL // 1024} KB total).",
                     10,
                 ),
                 "images": _paths("Absolute paths of pictures (png, jpg, gif, webp).", 10),

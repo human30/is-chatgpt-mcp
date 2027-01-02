@@ -281,6 +281,9 @@ class Turn:
     def work(self) -> None:
         raise NotImplementedError
 
+    def remember(self) -> None:
+        """Called once when the work is whole, before anyone hears of it. Never after a stop."""
+
     def tell(self, method: str, **params: Any) -> None:
         if not self._over.locked():
             self._watcher(method, params)
@@ -311,7 +314,9 @@ class Turn:
 
     def _end(self, status: str, reason: str = "") -> None:
         if not self._over.acquire(blocking=False):
-            return
+            return  # Whoever comes first decides how it ended, and with that what is remembered.
+        if status == "completed":
+            self.remember()
         if self._half and status != "completed":
             self._watcher("item/completed", {"item": {"type": "agentMessage", "text": self._half}})
         turn = {"id": self.id, "status": status, "error": {"message": reason} if reason else None}
@@ -348,13 +353,12 @@ class Question(Turn):
             self._body["service_tier"] = "priority"
         self._said: list[str] = []
 
-    def work(self) -> None:
-        self._follow()
+    def remember(self) -> None:
         content = self._direct.as_said("\n\n".join(self._said))
         reply = {"type": "message", "role": "assistant", "content": content}
         self._talk["history"] += [self._question, reply]
 
-    def _follow(self) -> None:
+    def work(self) -> None:
         events = {"Accept": "text/event-stream"}
         with self._direct.ask(self._direct.answers, self._body, **events) as self._answer:
             line = _line(self._answer)

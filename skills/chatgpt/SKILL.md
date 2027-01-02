@@ -90,8 +90,8 @@ named, `default` is used, or the first account without Codex where Codex is miss
 ## Files
 
 - Give inputs as absolute local paths. Web addresses are refused, so download the file first.
-- For `chatgpt_ask`, pass local UTF-8 text or code file paths in `files` (up to 10 files, 256 KB
-  total) so the server reads them directly without pasting large blobs into the prompt.
+- For `chatgpt_ask`, pass local UTF-8 text or code file paths in `files` (up to 10 files, 128 KB
+  each and 256 KB total) so the server reads them directly without pasting large blobs into the prompt.
 - Pass `save_to` with an absolute folder in the workspace when the result belongs to the project.
 - Show the user the saved file, not a description of it.
 

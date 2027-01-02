@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import sys
+import threading
 import time
 import unittest
 from urllib.parse import urlparse
@@ -134,6 +135,84 @@ class ClockTest(unittest.TestCase):
         self.assertIn("time limit", self.call("talking", started_at=now - 61))
         self.assertIn("closed", self.call("talking", started_at=now, _seen=clock - 91))
         self.assertIn("Nobody", self.call("waiting", created=now - 601))
+
+
+class EndedEarlyTest(unittest.TestCase):
+    """The user ends the call while it is still being set up."""
+
+    def setUp(self):
+        self.asked, self.watchers, self.at = [], {}, {}
+        self.measure_lock, self.measuring = threading.Lock(), set()
+        about = {"instructions": "", "minutes": 1}
+        self.call = live.LiveCall(self, self.prepare, about)
+        self.addCleanup(self.call.close)
+
+    # -- what the call needs of a client and its connection --
+
+    def connect(self):
+        return self
+
+    def require_plan(self, included_only=False):
+        self.reach("measure")
+        return {}
+
+    def prepare(self, connection):
+        self.reach("prepare")
+        return "t1"
+
+    def watch(self, thread_id, watcher):
+        self.watchers[thread_id] = watcher
+
+    def request(self, method, params=None, timeout=60):
+        if method != "account/rateLimits/read":
+            self.asked.append((method, params["threadId"]))
+        self.reach(method)
+        return {}
+
+    def reach(self, step):
+        """End the call from another thread, as the page does, when the test wants it here."""
+        if step == self.at.get("step"):
+            if self.at.get("answered"):
+                self.watchers["t1"]("thread/realtime/sdp", {"sdp": ANSWER_SDP})
+            ending = threading.Thread(target=self.call.end, args=("The user ended it.",))
+            ending.start()
+            ending.join(10)
+            self.assertFalse(ending.is_alive())
+
+    def end_at(self, step, **more):
+        self.at = {"step": step, **more}
+        with self.assertRaises(ToolError):
+            self.call.connect(OFFER)
+        self.assertEqual((self.call.status, self.call.reason), ("ended", "The user ended it."))
+        self.assertEqual(self.measuring, set())
+        self.assertNotEqual(self.call.quota["status"], "pending")
+        with self.assertRaises(ToolError):
+            self.call.connect(OFFER)
+        return [method for method, thread_id in self.asked if thread_id == "t1"]
+
+    def test_before_there_is_a_conversation(self):
+        self.assertEqual(self.end_at("measure"), [])
+
+    def test_while_the_conversation_is_made(self):
+        asked = self.end_at("prepare")
+        self.assertNotIn("thread/realtime/start", asked)
+        self.assertEqual(asked.count("thread/unsubscribe"), 1)
+        self.assertIsNone(self.watchers["t1"])
+
+    def test_while_the_call_is_asked_for(self):
+        for answered in (False, True):
+            with self.subTest(answered=answered):
+                self.setUp()
+                asked = self.end_at("thread/realtime/start", answered=answered)
+                whole = ["thread/realtime/start", "thread/realtime/stop", "thread/unsubscribe"]
+                self.assertEqual(asked, whole)
+                self.assertIsNone(self.watchers["t1"])
+
+    def test_a_bug_while_it_starts_does_not_leave_it_open(self):
+        self.call._prepare = lambda connection: {}["nothing"]
+        with self.assertRaises(ToolError):
+            self.call.connect(OFFER)
+        self.assertEqual((self.call.status, self.measuring), ("ended", set()))
 
 
 if __name__ == "__main__":

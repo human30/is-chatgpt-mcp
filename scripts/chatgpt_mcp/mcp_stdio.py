@@ -282,12 +282,7 @@ class Server:
 
     def _receive(self, message: Any) -> None:
         if isinstance(message, list):
-            requests = [
-                m
-                for m in message
-                if isinstance(m, dict) and "id" in m and isinstance(m.get("method"), str)
-            ]
-            batch = _Batch(len(requests), self._emit)
+            batch = _Batch(sum(map(_wants_answer, message)), self._emit)
             if not message:
                 self._emit(_error(None, RpcError(INVALID_REQUEST, "Empty batch")))
             for item in message:
@@ -297,8 +292,8 @@ class Server:
 
     def _dispatch(self, message: Any, answer: Callable[[Optional[dict[str, Any]]], Any]) -> None:
         if not isinstance(message, dict) or not isinstance(message.get("method"), str):
-            if not (isinstance(message, dict) and ("result" in message or "error" in message)):
-                self._emit(_error(None, RpcError(INVALID_REQUEST, "Not a JSON-RPC request")))
+            if _wants_answer(message):
+                answer(_error(None, RpcError(INVALID_REQUEST, "Not a JSON-RPC request")))
             return
         method = message["method"]
         params = message.get("params")
@@ -406,6 +401,7 @@ class Server:
 
     def _run_tool(self, tool: Tool, arguments: Any, call: Call) -> Optional[dict[str, Any]]:
         try:
+            call.check()  # It may have been cancelled while it waited for a slot.
             checked = check_arguments(tool.schema, {} if arguments is None else arguments)
             content = _as_content(tool.handler(checked, call))
             failed = False
@@ -449,6 +445,15 @@ def _uses_control_lane(tool: Tool, arguments: Any) -> bool:
     ):
         return True
     return False
+
+
+def _wants_answer(message: Any) -> bool:
+    """Whether ``_dispatch`` answers it: requests and nonsense, not notifications or responses."""
+    if not isinstance(message, dict):
+        return True
+    if isinstance(message.get("method"), str):
+        return "id" in message
+    return "result" not in message and "error" not in message
 
 
 def _key(request_id: Any) -> Any:
