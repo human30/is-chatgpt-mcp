@@ -3,8 +3,12 @@
 This is OpenAI's Sign in with ChatGPT for open-source apps on the user's own computer, written
 from https://developers.openai.com/siwc/token-sharing-open-source. The user signs in and allows
 the use of their plan on OpenAI's page, so no password ever comes here. What does come here are
-tokens. They stay in one file per account that only the user can read, they go to OpenAI and
-nowhere else, and nothing in this file prints, logs or returns one to an agent.
+tokens. They stay in files that only the user can read, they go to OpenAI and nowhere else, and
+nothing in this file prints, logs or returns one to an agent.
+
+``Keeper`` holds one sign-in of one account, and ``BrowserSignIn`` gets a new one. Both know only
+what all such sign-ins share. ``PlanKeeper`` and ``PlanSignIn`` are the documented one, and
+``backend.py`` has the one that Codex uses.
 """
 
 from __future__ import annotations
@@ -51,7 +55,7 @@ USAGE_PAGE = "https://chatgpt.com/settings/usage"
 FILE = "sign-in.json"
 
 _FIRST_TIME = "dynamic_agent_client"  # Only asks for an ID of our own; never saved as one.
-_PORT = 1455  # The one in OpenAI's example. Any other free port is allowed too.
+_PORTS = (1455, 1457)  # OpenAI's example has the first, and Codex falls back to the second.
 _RENEW_BEFORE_S = 300
 _PAGE_FOR_S = 1800.0  # How long a sign-in page may stay open.
 _LOCK_WAIT_S = 90.0
@@ -161,6 +165,15 @@ def _place(name: str) -> str:
 
 def _decode(part: str) -> bytes:
     return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+
+
+def claims_in(token: str) -> dict[str, Any]:
+    """What a token says about itself. Nobody has checked that yet."""
+    try:
+        found = json.loads(_decode(token.split(".")[1]))
+    except (ValueError, IndexError):
+        return {}
+    return found if isinstance(found, dict) else {}
 
 
 def verified(token: str, client_id: str, nonce: str) -> dict[str, Any]:
@@ -276,11 +289,24 @@ def _try_lock(handle: Any, on: bool) -> bool:
 
 
 class Keeper:
-    """The sign-in of one account on disk, and the only way to its access token."""
+    """One sign-in of one account on disk, and the only way to its access token."""
+
+    file = lock = ""
 
     def __init__(self, folder: str, name: str):
-        self.name, self.path = name, os.path.join(folder, FILE)
-        self._lock_path = os.path.join(folder, ".lock")
+        self.name, self.path = name, os.path.join(folder, self.file)
+        self._lock_path = os.path.join(folder, self.lock)
+
+    # -- what differs between the kinds --
+
+    def exchange(self, form: dict[str, str]) -> dict[str, Any]:
+        """Trade a code or a refresh token for new tokens."""
+        raise NotImplementedError
+
+    def revoke(self, form: dict[str, str]) -> None:
+        raise NotImplementedError
+
+    # -- the file --
 
     def read(self) -> dict[str, Any]:
         try:
@@ -320,10 +346,9 @@ class Keeper:
             "grant_type": "refresh_token",
             "client_id": str(record.get("client_id") or ""),
             "refresh_token": old,
-            "resource": RESOURCE,
         }
         try:
-            answer = _post(f"{ISSUER}/api/accounts/oauth/token", form)
+            answer = self.exchange(form)
         except Refused as exc:
             if exc.status < 500 and exc.code in _OVER:
                 self.save({**record, "access_token": "", "refresh_token": "", "expires_at": 0})
@@ -337,7 +362,7 @@ class Keeper:
         except Unreachable as exc:
             problem = str(exc)
         else:
-            record = {**record, **_tokens(answer, old)}
+            record = {**record, **tokens_in(answer, old)}
             try:
                 self.save(record)
             except OSError as exc:
@@ -357,12 +382,48 @@ class Keeper:
         with _alone(self._lock_path):
             record = self.read()
             if record.get("refresh_token"):
-                confirmed = _revoke(record)
+                confirmed = self.end(record)
             try:
                 os.unlink(self.path)
             except FileNotFoundError:
                 pass
         return confirmed
+
+    def end(self, record: dict[str, Any]) -> bool:
+        """Have OpenAI end a session. True once it confirmed that."""
+        form = {
+            "token": str(record["refresh_token"]),
+            "token_type_hint": "refresh_token",
+            "client_id": str(record.get("client_id") or ""),
+        }
+        for pause in (0, 1, 3):
+            time.sleep(pause)
+            try:
+                self.revoke(form)
+                return True
+            except Refused as exc:
+                if exc.status < 500:
+                    return False
+            except Unreachable:
+                pass
+        return False
+
+
+class PlanKeeper(Keeper):
+    file, lock = FILE, ".lock"
+
+    def exchange(self, form: dict[str, str]) -> dict[str, Any]:
+        return _post(f"{ISSUER}/api/accounts/oauth/token", {**form, "resource": RESOURCE})
+
+    def revoke(self, form: dict[str, str]) -> None:
+        with send(_place("revocation_endpoint"), data=urlencode(form).encode(), timeout=10):
+            pass
+
+    def over(self) -> SignedOut:
+        return SignedOut(
+            f"The account {self.name} is not signed in any more. chatgpt_add_account with the "
+            "same name and official=true opens OpenAI's sign-in page again."
+        )
 
 
 def _left(record: dict[str, Any]) -> float:
@@ -375,39 +436,33 @@ def _fresh(record: dict[str, Any], turned_down: str) -> bool:
     return bool(token) and token != turned_down and _left(record) > _RENEW_BEFORE_S
 
 
-def _tokens(answer: dict[str, Any], old_refresh: str = "") -> dict[str, Any]:
+def tokens_in(answer: dict[str, Any], old_refresh: str = "") -> dict[str, Any]:
     """The part of a token answer that is kept, and only when it is whole."""
     access, refresh = answer.get("access_token"), answer.get("refresh_token") or old_refresh
     if not (isinstance(access, str) and access and isinstance(refresh, str) and refresh):
         raise ToolError("OpenAI's answer held no usable sign-in. Try again.")
     seconds = answer.get("expires_in")
-    seconds = seconds if isinstance(seconds, (int, float)) and seconds > 0 else 3600
-    kept = {"access_token": access, "refresh_token": refresh, "expires_at": time.time() + seconds}
+    if isinstance(seconds, (int, float)) and seconds > 0:
+        ends = time.time() + seconds
+    else:
+        ends = claims_in(access).get("exp")
+        ends = float(ends) if isinstance(ends, (int, float)) else time.time() + 3600
+    kept = {"access_token": access, "refresh_token": refresh, "expires_at": ends}
     if isinstance(answer.get("scope"), str):
         kept["scopes"] = answer["scope"].split()
     return kept
 
 
-def _revoke(record: dict[str, Any]) -> bool:
-    form = {
-        "token": str(record["refresh_token"]),
-        "token_type_hint": "refresh_token",
-        "client_id": str(record.get("client_id") or ""),
-    }
-    for pause in (0, 1, 3):
-        time.sleep(pause)
-        try:
-            with send(_place("revocation_endpoint"), data=urlencode(form).encode(), timeout=10):
-                return True
-        except Refused as exc:
-            if exc.status < 500:
-                return False
-        except Unreachable:
-            pass
-    return False
-
-
 # --- signing in --------------------------------------------------------------------------
+
+ANOTHER = (
+    "That was another ChatGPT account than the one registered under this name. Choose the same "
+    "account, or register the other one under a new name."
+)
+_NO_PORT = (
+    "The ports 1455 and 1457 on this computer are both in use, probably by another sign-in that is "
+    "still open. Finish or close that one and try again."
+)
 
 
 class _Listener(ThreadingHTTPServer):
@@ -418,37 +473,60 @@ class _Listener(ThreadingHTTPServer):
 class BrowserSignIn:
     """One attempt: an address on this computer waits for what OpenAI's page sends back."""
 
-    def __init__(self, keeper: Keeper, host: str):
-        self._keeper, self._known = keeper, keeper.read()
-        self._state, self._nonce = secrets.token_hex(32), secrets.token_hex(32)
-        self._proof = secrets.token_urlsafe(64)
+    any_port = True
+
+    def __init__(self, keeper: Keeper, email: str = ""):
+        self.keeper = keeper
+        self._email = email  # Whose account this has to be, if that is known already.
+        self._state, self._proof = secrets.token_hex(32), secrets.token_urlsafe(64)
         self._outcome: Optional[dict[str, Any]] = None
         self._one = threading.Lock()
-        try:
-            self._server = _Listener(("127.0.0.1", _PORT), _handler(self))
-        except OSError:
-            self._server = _Listener(("127.0.0.1", 0), _handler(self))
-        self.address = f"127.0.0.1:{self._server.server_address[1]}"
-        self._back_to = f"http://{self.address}/auth/callback"
+        self._server = self._listen()
+        port = self._server.server_address[1]
+        self.hosts = (f"127.0.0.1:{port}", f"localhost:{port}")
+        self._back_to = f"http://127.0.0.1:{port}/auth/callback"
         digest = hashlib.sha256(self._proof.encode()).digest()
-        asked = {
-            # An account that signs in again keeps its ID, so OpenAI doesn't list the app twice.
-            "client_id": self._known.get("client_id") or _FIRST_TIME,
-            "ext_agent_host_id": host,
+        self.page = self.address({
             "response_type": "code",
             "redirect_uri": self._back_to,
-            "scope": SCOPES,
-            "resource": RESOURCE,
             "state": self._state,
-            "nonce": self._nonce,
             "code_challenge_method": "S256",
             "code_challenge": base64.urlsafe_b64encode(digest).rstrip(b"=").decode(),
-        }
-        if not self._known.get("client_id"):
-            asked["agent_name_hint"] = APP
-        self.page = f"{ISSUER}/api/accounts/authorize?{urlencode(asked)}"
+        })  # fmt: skip
         threading.Thread(target=self._server.serve_forever, args=(0.05,), daemon=True).start()
         self._later(_PAGE_FOR_S, self._expire)
+
+    def _listen(self) -> _Listener:
+        for port in (*_PORTS, 0) if self.any_port else _PORTS:
+            try:
+                return _Listener(("127.0.0.1", port), _handler(self))
+            except OSError:
+                pass
+        raise ToolError(_NO_PORT)
+
+    # -- what differs between the kinds --
+
+    def address(self, asked: dict[str, str]) -> str:
+        raise NotImplementedError
+
+    def record(self, given: dict[str, str]) -> dict[str, Any]:
+        """Get the tokens for what the page sent back, as they will be kept."""
+        raise NotImplementedError
+
+    def trade(self, client_id: str, code: str) -> dict[str, Any]:
+        return self.keeper.exchange({
+            "grant_type": "authorization_code",
+            "client_id": client_id,
+            "code": code,
+            "code_verifier": self._proof,
+            "redirect_uri": self._back_to,
+        })  # fmt: skip
+
+    def same(self, email: str) -> None:
+        if self._email and email and email.lower() != self._email.lower():
+            raise ToolError(ANOTHER)
+
+    # -- the attempt --
 
     def ended(self) -> Optional[dict[str, Any]]:
         return self._outcome
@@ -479,53 +557,68 @@ class BrowserSignIn:
             return {"error": "This page belongs to another sign-in."}
         with self._one:  # A reloaded page waits here and then sees how it ended.
             if self._outcome is None:
-                try:
-                    self._keeper.save(self._record(given))
-                    self._outcome = {"success": True}
-                except ToolError as exc:
-                    self._outcome = {"error": str(exc)}
-                except Refused as exc:
-                    self._outcome = {"error": f"{exc.said or 'no reason given'} ({exc})"}
-                except Unreachable as exc:
-                    self._outcome = {"error": f"OpenAI could not be reached: {exc}"}
-                except OSError as exc:
-                    self._outcome = {"error": f"The sign-in could not be saved: {exc.strerror}"}
+                self._outcome = self._finish(given)
                 self._later(10, self.cancel)  # Long enough for a reloaded page.
             return self._outcome
 
-    def _record(self, given: dict[str, str]) -> dict[str, Any]:
-        if given.get("error"):
-            raise ToolError(given.get("error_description") or given["error"])
+    def _finish(self, given: dict[str, str]) -> dict[str, Any]:
+        try:
+            if given.get("error"):
+                raise ToolError(given.get("error_description") or given["error"])
+            self.keeper.save(self.record(given))
+        except ToolError as exc:
+            return {"error": str(exc)}
+        except Refused as exc:
+            return {"error": f"{exc.said or 'no reason given'} ({exc})"}
+        except Unreachable as exc:
+            return {"error": f"OpenAI could not be reached: {exc}"}
+        except OSError as exc:
+            return {"error": f"The sign-in could not be saved: {exc.strerror}"}
+        return {"success": True}
+
+
+class PlanSignIn(BrowserSignIn):
+    """Sign in with ChatGPT, with the use of the plan."""
+
+    def __init__(self, keeper: PlanKeeper, host_id: str, email: str = ""):
+        self._host_id, self._known, self._nonce = host_id, keeper.read(), secrets.token_hex(32)
+        super().__init__(keeper, email)
+
+    def address(self, asked: dict[str, str]) -> str:
+        asked = {
+            **asked,
+            # An account that signs in again keeps its ID, so OpenAI doesn't list the app twice.
+            "client_id": self._known.get("client_id") or _FIRST_TIME,
+            "ext_agent_host_id": self._host_id,
+            "scope": SCOPES,
+            "resource": RESOURCE,
+            "nonce": self._nonce,
+        }
+        if not self._known.get("client_id"):
+            asked["agent_name_hint"] = APP
+        return f"{ISSUER}/api/accounts/authorize?{urlencode(asked)}"
+
+    def record(self, given: dict[str, str]) -> dict[str, Any]:
         known = self._known.get("client_id")
         client_id = given.get("client_id") or known or ""
         if not given.get("code") or not client_id or client_id == _FIRST_TIME:
             raise ToolError("OpenAI's page did not finish the registration. Try again.")
         if known and client_id != known:
             raise ToolError("OpenAI's page answered for another registration. Try again.")
-        form = {
-            "grant_type": "authorization_code",
-            "client_id": client_id,
-            "code": given["code"],
-            "code_verifier": self._proof,
-            "redirect_uri": self._back_to,
-            "resource": RESOURCE,
-        }
-        answer = _post(f"{ISSUER}/api/accounts/oauth/token", form)
-        tokens = _tokens(answer)
+        answer = self.trade(client_id, given["code"])
+        tokens = tokens_in(answer)
         try:
             who = verified(str(answer.get("id_token") or ""), client_id, self._nonce)
             if self._known.get("subject") not in (None, who["sub"]):
-                raise ToolError(
-                    "That was another ChatGPT account than the one registered under this name. "
-                    "Choose the same account, or register the other one under a new name."
-                )
+                raise ToolError(ANOTHER)
+            self.same(str(who.get("email") or ""))
             if PLAN_USE not in tokens.get("scopes", ()):
                 raise ToolError(
                     "The use of the ChatGPT plan was not allowed on OpenAI's page, so there is "
                     "nothing to ask with. Sign in again and allow it."
                 )
         except (ToolError, Refused, Unreachable):
-            _revoke({**tokens, "client_id": client_id})
+            self.keeper.end({**tokens, "client_id": client_id})
             raise
         return {
             "about": "A ChatGPT sign-in. Never share this file.",
@@ -540,17 +633,17 @@ class BrowserSignIn:
 _WORDS = {
     "en": {
         "done": "You're using your ChatGPT plan",
-        "more": f"Questions you send through {APP} use your plan. You can see and limit its use "
-        "in your ChatGPT settings. You can close this window.",
-        "link": "Manage usage",
+        "more": f"What you do through {APP} uses your plan's limits. ChatGPT's settings show how "
+        "much. You can close this window.",
+        "link": "See usage",
         "failed": "The sign-in didn't work",
         "again": "Go back to your assistant and try again.",
     },
     "ko": {
         "done": "이제 ChatGPT 구독을 써요",
-        "more": f"{APP}에서 보내는 질문은 내 구독 한도를 써요. 얼마나 썼는지 보고 제한하는 건 "
-        "ChatGPT 설정에서 할 수 있어요. 이 창은 닫아도 돼요.",
-        "link": "사용량 관리",
+        "more": f"{APP}로 하는 일은 내 구독 한도를 써요. 얼마나 썼는지는 ChatGPT 설정에서 볼 수 "
+        "있어요. 이 창은 닫아도 돼요.",
+        "link": "사용량 보기",
         "failed": "로그인하지 못했어요",
         "again": "에이전트로 돌아가서 다시 시도해 주세요.",
     },
@@ -584,7 +677,7 @@ def _handler(attempt: BrowserSignIn) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:
             asked = urlsplit(self.path)
-            if self.headers.get("Host") != attempt.address or asked.path != "/auth/callback":
+            if self.headers.get("Host") not in attempt.hosts or asked.path != "/auth/callback":
                 self._reply(404, b"Not found", "text/plain")
                 return
             outcome = attempt.receive(parse_qs(asked.query))

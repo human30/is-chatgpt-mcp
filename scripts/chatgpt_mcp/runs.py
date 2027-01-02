@@ -33,6 +33,9 @@ _PHASES = {
 }
 
 
+Client = Union[Codex, Direct]
+
+
 def fingerprint(*parts: Any) -> str:
     """A stable hash of plain values and bytes."""
     digest = hashlib.sha256()
@@ -45,9 +48,11 @@ def fingerprint(*parts: Any) -> str:
 class Conversation:
     """A thread that can be asked more than once while this server runs."""
 
-    def __init__(self, connection: Union[Connection, Line], thread_id: str, model: str):
+    def __init__(self, client: Client, connection: Union[Connection, Line], started: Any):
         self.id = f"talk-{secrets.token_hex(4)}"
-        self.connection, self.thread_id, self.model = connection, thread_id, model
+        self.client, self.connection = client, connection
+        self.thread_id = started["thread"]["id"]
+        self.model = str(started.get("model") or "")
         self.busy = False
         self.included_only = False
 
@@ -260,8 +265,7 @@ def _why(error: Any) -> str:
 
 
 class Runs:
-    def __init__(self, client: Union[Codex, Direct]):
-        self.client = client
+    def __init__(self) -> None:
         self._runs: OrderedDict[str, Run] = OrderedDict()
         self._talks: OrderedDict[str, Conversation] = OrderedDict()
         self._starting = 0
@@ -269,10 +273,9 @@ class Runs:
 
     # -- conversations --
 
-    def open(self, **options: Any) -> Conversation:
-        connection = self.client.connect()
-        started = self.client.start_thread(connection, **options)
-        talk = Conversation(connection, started["thread"]["id"], str(started.get("model") or ""))
+    def open(self, client: Client, **options: Any) -> Conversation:
+        connection = client.connect()
+        talk = Conversation(client, connection, client.start_thread(connection, **options))
         with self._lock:
             self._talks[talk.id] = talk
             idle = [t for t in self._talks.values() if not t.busy and t is not talk]
@@ -318,6 +321,7 @@ class Runs:
         method: str,
         params: dict[str, Any],
         *,
+        client: Client,
         images: int = 0,
         included_only: bool = False,
         continued: Optional[Conversation] = None,
@@ -342,7 +346,7 @@ class Runs:
                 continued.busy = True
         measurement: Optional[Measurement] = None
         try:
-            measurement = Measurement(self.client, included_only)
+            measurement = Measurement(client, included_only)
             talk = continued or open_talk()
         except Exception:
             if measurement is not None:

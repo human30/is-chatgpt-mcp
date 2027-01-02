@@ -42,14 +42,16 @@ const $ = id => document.getElementById(id);
 const note = text => { $("note").textContent = text; };
 $("title").textContent = say.title; $("go").textContent = say.go;
 $("mute").textContent = say.mute; $("end").textContent = say.end; note(say.ready);
-let peer, mic, over = false;
+let peer, mic, line, relays = false, heard = [], over = false;
 fetch("state").then(answer => answer.json()).then(state => {
+  relays = state.relays;
   if (state.account) $("title").textContent += " · " + state.account;
 }).catch(() => {});
 
 function hangUp(text) {
   if (over) return;
   over = true;
+  if (relays && line && line.readyState === "open") line.send('{"type":"session.close"}');
   if (peer) peer.close();
   if (mic) mic.getTracks().forEach(track => track.stop());
   $("voice").srcObject = null;
@@ -66,8 +68,17 @@ function draw(lines) {
   }));
 }
 
+// Without Codex nobody else listens to the call, so this page tells the server what was said.
+async function relay() {
+  const events = heard;
+  heard = [];
+  const answer = await fetch("heard", { method: "POST", body: JSON.stringify(events) });
+  for (const event of await answer.json()) line.send(JSON.stringify(event));
+}
+
 async function look() {
   try {
+    if (relays && line.readyState === "open") await relay();
     const state = await (await fetch("state")).json();
     draw(state.lines);
     if (state.status === "ended") hangUp(say.over);
@@ -91,7 +102,11 @@ $("go").onclick = async () => {
       if (peer.connectionState === "failed") fetch("end", { method: "POST" });
     };
     mic.getTracks().forEach(track => peer.addTrack(track, mic));
-    peer.createDataChannel("oai-events");
+    line = peer.createDataChannel("oai-events");
+    line.onmessage = event => {
+      const told = JSON.parse(event.data);
+      if (relays && !String(told.type).includes("audio.delta")) heard.push(told);
+    };
     await peer.setLocalDescription(await peer.createOffer());
     await new Promise(done => {
       if (peer.iceGatheringState === "complete") return done();
@@ -111,7 +126,11 @@ $("mute").onclick = () => {
   $("mute").textContent = track.enabled ? say.mute : say.unmute;
   note(track.enabled ? say.talking : say.muted);
 };
-$("end").onclick = async () => { await fetch("end", { method: "POST" }).catch(() => {}); hangUp(say.over); };
+$("end").onclick = async () => {
+  if (relays && line.readyState === "open") await relay().catch(() => {});
+  await fetch("end", { method: "POST" }).catch(() => {});
+  hangUp(say.over);
+};
 addEventListener("pagehide", () => { if (!over && peer) navigator.sendBeacon("end"); });
 </script>
 </html>
