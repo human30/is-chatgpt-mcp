@@ -217,4 +217,10 @@ python3 -m unittest discover -s tests
 
 테스트 대부분은 `codex` 명령이 필요하고, 없으면 건너뛰어요. 내 로그인도 한도도 쓰지 않아요.
 
+나머지는 Python만 있으면 되고 컴퓨터 밖으로 아무것도 보내지 않아요. `codex`가 설치돼 있거나 `CI`가 설정된 곳에서 CI처럼 이것만 돌리려면 이렇게 해요.
+
+```bash
+env -u CI TEST_CODEX= PATH=/usr/bin:/bin python3 -m unittest discover -s tests
+```
+
 [MIT License](LICENSE)

@@ -20,7 +20,7 @@ from stdio_client import ROOT, Client
 
 SERVE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "serve.py")
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
-from chatgpt_mcp import sign_in
+from chatgpt_mcp import direct, sign_in
 
 
 class Signing:
@@ -541,6 +541,112 @@ class AskTest(DirectCase):
             self.client.refused("chatgpt_ask", {"prompt": "x", "files": [self.file(name, raw)]})
         self.assertEqual(self.openai.seen, [])
         self.ask(files=[self.file(".env.example", b"A="), self.file(".gitignore", b"x")])
+
+
+class Stream:
+    """An answer that stops in the middle until the test lets it go on."""
+
+    def __init__(self, words, held=False):
+        item = says(words)
+        whole = {"type": "response.completed", "response": {}}
+        events = ({"type": "response.output_item.done", "item": item}, whole)
+        self._chunks = [f"data: {json.dumps(event)}\n\n".encode() for event in events]
+        self.reached, self.go_on, self.left = (threading.Event() for _ in range(3))
+        if not held:
+            self.go_on.set()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.left.set()
+
+    def read1(self, size):
+        if len(self._chunks) == 1:
+            self.reached.set()
+            self.go_on.wait(10)
+        return self._chunks.pop(0) if self._chunks else b""
+
+
+class HistoryTest(unittest.TestCase):
+    """What a conversation remembers when a turn is stopped and the next one begins at once."""
+
+    def setUp(self):
+        test = self
+
+        class Client(direct.Direct):
+            def __init__(self):
+                self.tokens = {"input": 0, "output": 0}
+                self.sent, self.streams = [], []
+
+            def ask(self, path, body=None, seconds=0, **more):
+                self.sent.append([part["content"] for part in body["input"]])
+                return self.streams.pop(0)
+
+        self.before = threading.enumerate()
+        self.client, self.ends = Client(), []
+        self.ended = threading.Semaphore(0)
+        self.line = direct.Line(self.client)
+        self.talk_id = self.line.open({"model": "m"})["thread"]["id"]
+        self.talk = self.line._talks[self.talk_id]
+
+        def watcher(method, params):
+            if method == "turn/completed":
+                test.ends.append(params["turn"]["status"])
+                test.ended.release()
+
+        self.line.watch(self.talk_id, watcher)
+
+    def begin(self, prompt, stream):
+        self.client.streams.append(stream)
+        asked = {"threadId": self.talk_id, "input": [{"type": "text", "text": prompt}]}
+        return self.line.request("turn/start", asked)["turn"]["id"]
+
+    def remembered(self):
+        said = [part["content"] for part in self.talk["history"]]
+        return [words if isinstance(words, str) else words[0]["text"] for words in said]
+
+    def test_a_stopped_turn_is_forgotten_even_when_its_answer_still_comes(self):
+        first = Stream("Late.", held=True)
+        turn_id = self.begin("one", first)
+        self.assertTrue(first.reached.wait(10))
+        self.line.request("turn/interrupt", {"threadId": self.talk_id, "turnId": turn_id})
+        self.begin("two", Stream("Second."))
+        for _ in range(2):
+            self.assertTrue(self.ended.acquire(timeout=10))
+        first.go_on.set()
+        self.assertTrue(first.left.wait(10))
+        for thread in threading.enumerate():
+            if thread not in self.before:
+                thread.join(10)
+        self.assertEqual(self.ends, ["interrupted", "completed"])
+        self.assertEqual(len(self.client.sent[1]), 1)
+        self.assertEqual(self.remembered(), ["two", "Second."])
+
+    def test_a_stop_after_the_last_word_decides_too(self):
+        question = self.question("one")
+        work = question.work
+
+        def stopped_at_the_end():
+            work()  # Everything was read, and nobody was told yet.
+            question.stop()
+
+        question.work = stopped_at_the_end
+        question.run()
+        self.assertEqual((self.ends, self.remembered()), (["interrupted"], []))
+
+    def test_a_whole_answer_is_remembered_before_anyone_hears_of_it(self):
+        known = []
+        question = self.question("one", lambda method, params: known.append(self.remembered()))
+        question.run()
+        question.stop()  # Too late to change anything.
+        self.assertEqual((known[-1], self.remembered()), (["one", "Whole."], ["one", "Whole."]))
+
+    def question(self, prompt, watcher=None):
+        self.client.streams.append(Stream("Whole."))
+        params = {"input": [{"type": "text", "text": prompt}]}
+        watcher = watcher or self.line._watchers[self.talk_id]
+        return direct.Question(self.client, self.talk, params, watcher)
 
 
 class BothTest(Signing, CodexCase):

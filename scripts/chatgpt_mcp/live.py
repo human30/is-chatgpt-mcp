@@ -57,6 +57,8 @@ class LiveCall:
         self._included_only = bool(about.get("included_only"))
         self._measurement: Optional[Measurement] = None
         self.quota: dict[str, Any] = {"status": "pending"}
+        self._taken = False  # Whether a browser's offer was taken. That happens only once.
+        self._starting = False  # While connect() sets the call up, only it takes the call down.
         self._thread_id = ""
         self._turn_id = ""
         self._answer = ""
@@ -74,40 +76,54 @@ class LiveCall:
     def connect(self, offer: str) -> str:
         """Take the browser's WebRTC offer and return ChatGPT's answer."""
         with self._changed:
-            if self.status != "waiting" or self._thread_id:
+            if self.status != "waiting" or self._taken:
                 raise ToolError("This voice chat was already started once.")
-            self._thread_id = "starting"
+            self._taken = self._starting = True
         try:
-            connection = self._connection = self._voice or self._client.connect()
-            measurement = Measurement(self._client, self._included_only)
-            with self._changed:
-                if self.status == "ended":
-                    measurement.cancel()
-                    raise ToolError("This voice chat has ended.")
-                self._measurement = measurement
-            self._thread_id = self._prepare(connection)
-            connection.watch(self._thread_id, self._event)
-            order = {
-                "threadId": self._thread_id,
-                "version": "v3",
-                "outputModality": "audio",
-                "transport": {"type": "webrtc", "sdp": offer},
-                "includeStartupContext": False,
-                "prompt": self.instructions,
-            }
-            connection.request("thread/realtime/start", order, 60)
-        except (RpcFailed, ToolError) as exc:
+            self._set_up(offer)
+        except Exception as exc:  # A call that nobody can end would block every later one.
             self.end(f"It could not start: {exc}")
             raise ToolError(str(exc)) from None
+        finally:
+            with self._changed:
+                self._starting = False
+                ended = self.status == "ended"
+            if ended:
+                self._take_down()
         with self._changed:
             self._changed.wait_for(
                 lambda: self._answer or self.status == "ended", timeout=_ANSWER_WAIT_S
             )
-            answer = self._answer
+            answer = "" if self.status == "ended" else self._answer
         if not answer:
-            self.end(self.reason or "ChatGPT did not answer the call.")
+            self.end("ChatGPT did not answer the call.")
             raise ToolError(self.reason)
         return answer
+
+    def _set_up(self, offer: str) -> None:
+        """Everything up to asking for the call. The user can end it at any moment of this."""
+        connection = self._connection = self._voice or self._client.connect()
+        self._go_on()
+        self._measurement = Measurement(self._client, self._included_only)
+        self._go_on()
+        self._thread_id = self._prepare(connection)
+        self._go_on()
+        connection.watch(self._thread_id, self._event)
+        order = {
+            "threadId": self._thread_id,
+            "version": "v3",
+            "outputModality": "audio",
+            "transport": {"type": "webrtc", "sdp": offer},
+            "includeStartupContext": False,
+            "prompt": self.instructions,
+        }
+        self._go_on()  # The last look: from here on the call has to be stopped, too.
+        connection.request("thread/realtime/start", order, 60)
+
+    def _go_on(self) -> None:
+        with self._changed:
+            if self.status == "ended":
+                raise ToolError("This voice chat has ended.")
 
     def _event(self, method: str, params: dict[str, Any]) -> None:
         if method == "thread/realtime/sdp":
@@ -153,8 +169,14 @@ class LiveCall:
                 return
             self.status, self.reason, self.ended_at = "ended", reason, time.time()
             self._changed.notify_all()
+            if self._starting:
+                return  # connect() sees it at its next step and takes down what there is by then.
+        self._take_down()
+
+    def _take_down(self) -> None:
+        """Runs once: in end(), or at the end of connect() when the call ended during that."""
         connection, thread_id = self._connection, self._thread_id
-        if connection and thread_id and thread_id != "starting":
+        if connection and thread_id:
             for method, extra in (
                 ("thread/realtime/stop", {}),
                 ("turn/interrupt", {"turnId": self._turn_id}),
@@ -185,7 +207,7 @@ class LiveCall:
         while self.status != "ended":
             time.sleep(1)
             if self.status == "waiting":
-                if not self._thread_id and time.time() - self.created > _NEVER_OPENED_S:
+                if not self._taken and time.time() - self.created > _NEVER_OPENED_S:
                     self.end("Nobody started it within 10 minutes.")
             elif time.time() - self.started_at > self.max_seconds:
                 self.end("It reached its time limit.")
